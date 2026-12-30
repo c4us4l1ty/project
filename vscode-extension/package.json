@@ -76,6 +76,12 @@
           "type": "boolean",
           "default": true,
           "description": "Windows only: if no Python is found, run chat.ps1 (built-in PowerShell, no install needed, non-streaming)."
+        },
+        "pendriveAI.requestTimeout": {
+          "type": "number",
+          "default": 600,
+          "minimum": 1,
+          "description": "Seconds without backend output before the extension terminates a hung request (minimum 1)."
         }
       }
     }

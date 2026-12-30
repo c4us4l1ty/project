@@ -348,6 +348,7 @@ async function main() {
     await cmds["pendriveAI.ask"]();
     await waitFor(() => doc.getText().includes("(error: stream interrupted"), "error appended after partial");
     assert.ok(doc.getText().includes("partial answer"), "partial answer kept: " + JSON.stringify(doc.getText()));
+    assert.ok(doc.getText().trimEnd().endsWith("Q:"), "failed ask restores next-question scaffold");
     assert.ok(errors.some((m) => m.includes("stream interrupted")), "error surfaced: " + errors.join(" | "));
     ptr.chatScript = path.join(repoRoot, "chat.py");
     fs.writeFileSync(pointerPath, JSON.stringify(ptr));
@@ -409,9 +410,126 @@ async function main() {
     console.log("PASS  12 stale pointer auto-discovers pendrive (chat.py + keys)");
   }
 
-  // The only error ever shown across all scenarios is scenario 10's.
-  assert.strictEqual(errors.length, 1, "unexpected error messages: " + errors.join(" | "));
-  assert.ok(errors[0].includes("stream interrupted"));
+  // 13) HTML comments stay closed and markup is not sent as chat history
+  {
+    const { doc } = makeEditor("<!-- Q: html question? -->\n<p>keep this markup</p>\n", {
+      languageId: "html", fileName: "m/page.html",
+    });
+    await cmds["pendriveAI.ask"]();
+    await waitFor(() => doc.getText().includes("<!-- A: [demo mode"), "HTML answer streamed");
+    const text = doc.getText();
+    assert.strictEqual((text.match(/<!--/g) || []).length, (text.match(/-->/g) || []).length,
+      "every HTML comment is closed");
+    assert.ok(text.includes("You asked: html question?"), "HTML question is parsed without its delimiter");
+    assert.ok(!text.includes("You asked: html question?\n<p>"), "markup outside comments is not history");
+    console.log("PASS  13 HTML comments remain valid and markup stays out of history");
+  }
+
+  // 14) Bare Q: in a code file is rejected without editing the source.
+  {
+    const before = "Q: hello?\n";
+    const { doc } = makeEditor(before, { languageId: "python", fileName: "n/app.py" });
+    await cmds["pendriveAI.ask"]();
+    assert.strictEqual(doc.getText(), before, "rejected request leaves source untouched");
+    assert.ok(errors.some((m) => m.includes("bare Q:")), "actionable code-marker error shown");
+    console.log("PASS  14 bare code marker rejected without edits");
+  }
+
+  // 15) A hung backend is terminated and reported instead of hanging forever.
+  {
+    const fakeHang = path.join(tmpDemo, "fake_hang.py");
+    fs.writeFileSync(fakeHang, "import time\ntime.sleep(30)\n");
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeHang;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    settings.requestTimeout = 1; // one-second inactivity timeout
+    const { doc } = makeEditor("Q: timeout?\n", { languageId: "markdown", fileName: "o/chat.md" });
+    await cmds["pendriveAI.ask"]();
+    assert.ok(doc.getText().includes("(error:"), "timeout error appended");
+    assert.ok(doc.getText().trimEnd().endsWith("Q:"), "timeout restores scaffold");
+    assert.ok(errors.some((m) => m.includes("no output")), "inactivity error shown: " + errors.join(" | "));
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    delete settings.requestTimeout;
+    console.log("PASS  15 hung backend times out and restores scaffold");
+  }
+
+  // 16) Completion source is not chat protocol: Q:/A: lines stay untouched.
+  {
+    const fakeCompletion = path.join(tmpDemo, "fake_completion.py");
+    fs.writeFileSync(
+      fakeCompletion,
+      [
+        "import sys, json",
+        "sys.stdin.read()",
+        "print(json.dumps({'type': 'delta', 'text': 'Q: code\\nA: code\\n'}))",
+        "print(json.dumps({'type': 'done'}))",
+        "",
+      ].join("\n")
+    );
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeCompletion;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    const { doc, editor } = makeEditor("x = 1\n", { languageId: "python", fileName: "p/app.py" });
+    select(doc, editor, 0, 5);
+    await cmds["pendriveAI.complete"]();
+    await waitFor(() => doc.getText().includes("Q: code"), "completion source streamed");
+    assert.ok(doc.getText().includes("Q: code\nA: code"), "marker-like source lines preserved");
+    assert.ok(!doc.getText().includes("\u200b"), "completion has no chat zero-width guards");
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  16 completion preserves marker-like source lines");
+  }
+
+  // 17) A failed completion restores the original source selection.
+  {
+    const fakeFailure = path.join(tmpDemo, "fake_completion_failure.py");
+    fs.writeFileSync(fakeFailure, "import sys\nsys.stdin.read()\nsys.exit(3)\n");
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeFailure;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    const before = "x = 1\n";
+    const { doc, editor } = makeEditor(before, { languageId: "python", fileName: "q/app.py" });
+    select(doc, editor, 0, 5);
+    await cmds["pendriveAI.complete"]();
+    assert.strictEqual(doc.getText(), before, "failed completion restores source");
+    assert.ok(!doc.getText().includes("(error:"), "source is not overwritten by an error");
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  17 failed completion restores source selection");
+  }
+
+  // 18) CR-only JSONL from a backend is parsed as separate events.
+  {
+    const fakeCr = path.join(tmpDemo, "fake_cr_jsonl.py");
+    fs.writeFileSync(
+      fakeCr,
+      [
+        "import sys, json",
+        "sys.stdin.read()",
+        "sys.stdout.write(json.dumps({'type': 'delta', 'text': 'CR answer'}) + '\\r')",
+        "sys.stdout.write(json.dumps({'type': 'done'}) + '\\r')",
+        "sys.stdout.flush()",
+        "",
+      ].join("\n")
+    );
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeCr;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    const { doc } = makeEditor("Q: cr?\n", { languageId: "markdown", fileName: "r/chat.md" });
+    await cmds["pendriveAI.ask"]();
+    await waitFor(() => doc.getText().includes("A: CR answer"), "CR-only JSONL streamed");
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  18 CR-only JSONL backend events parsed");
+  }
+
+  // Scenarios 10, 14, 15, and 17 intentionally surface errors; no others are allowed.
+  assert.strictEqual(errors.length, 4, "unexpected error messages: " + errors.join(" | "));
+  assert.ok(errors.some((m) => m.includes("stream interrupted")));
+  assert.ok(errors.some((m) => m.includes("bare Q:")));
+  assert.ok(errors.some((m) => m.includes("no output")));
+  assert.ok(errors.some((m) => m.includes("exited with code 3")));
   console.log("\nALL EXTENSION SCENARIOS PASS");
 }
 

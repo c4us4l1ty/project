@@ -24,46 +24,95 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$textProvided = $PSBoundParameters.ContainsKey('Text')
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Config -and $env:AI_CONFIG) { $Config = $env:AI_CONFIG }
 if (-not $Config) {
     $candidate = Join-Path $ScriptDir 'config.txt'
-    if (Test-Path $candidate) { $Config = $candidate }
+    if (Test-Path -LiteralPath $candidate) { $Config = $candidate }
+}
+if ($Config -and -not (Test-Path -LiteralPath $Config)) {
+    throw "Configuration file not found: $Config"
 }
 
 function Read-Config([string]$Path) {
     $cfg = @{}
-    if ($Path -and (Test-Path $Path)) {
+    if ($Path -and (Test-Path -LiteralPath $Path)) {
         foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
             $t = $line.Trim()
             if (-not $t -or $t.StartsWith('#')) { continue }
             $i = $t.IndexOf('=')
             if ($i -lt 1) { continue }
             $k = $t.Substring(0, $i).Trim().ToLower()
-            $v = $t.Substring($i + 1).Trim().Trim('"').Trim("'")
+            $v = $t.Substring($i + 1).Trim()
+            if ($v.Length -gt 0 -and ($v[0] -eq '"' -or $v[0] -eq "'")) {
+                $quote = [string]$v[0]
+                $end = $v.IndexOf($quote, 1)
+                if ($end -ge 0) { $v = $v.Substring(1, $end - 1) }
+            } else {
+                $hashIdx = $v.IndexOf(' #')
+                if ($hashIdx -ge 0) { $v = $v.Substring(0, $hashIdx).TrimEnd() }
+            }
             $cfg[$k] = $v
         }
     }
     if ($env:AI_PROVIDER) { $cfg['provider'] = $env:AI_PROVIDER }
     if ($env:AI_API_KEY)  { $cfg['api_key'] = $env:AI_API_KEY }
     if ($env:AI_MODEL)    { $cfg['model'] = $env:AI_MODEL }
+    if ($env:AI_BASE_URL) { $cfg['base_url'] = $env:AI_BASE_URL }
     return $cfg
 }
 
 function Get-Turns([string]$Content) {
     $turns = New-Object System.Collections.ArrayList
     $current = $null
-    foreach ($line in ($Content -split '\r?\n')) {
+    foreach ($line in ($Content -split '\r\n|\r|\n')) {
         if ($line -match '^\s*(#|//|--|<!--)?\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$') {
             $marker = $Matches[2].ToLower()
             $pfx = if ($Matches[1]) { $Matches[1] + ' ' } else { '' }
+            $body = $Matches[3]
+            $html = ($pfx.Trim() -eq '<!--')
+            $htmlClosed = $false
+            if ($html) {
+                $closeIdx = $body.IndexOf('-->')
+                if ($closeIdx -ge 0) {
+                    $body = $body.Substring(0, $closeIdx).TrimEnd()
+                    $htmlClosed = $true
+                }
+            }
             $role = if ($marker -in @('q','question','you','user')) { 'user' } else { 'assistant' }
-            $current = @{ Role = $role; Prefix = $pfx; Lines = New-Object System.Collections.ArrayList }
-            [void]$current.Lines.Add($Matches[3])
+            $current = @{
+                Role = $role; Prefix = $pfx; Lines = New-Object System.Collections.ArrayList
+                Html = $html; HtmlClosed = $htmlClosed
+            }
+            [void]$current.Lines.Add($body)
             [void]$turns.Add($current)
         } elseif ($null -ne $current) {
-            [void]$current.Lines.Add($line)
+            if ($current.Html) {
+                $trim = $line.Trim()
+                if ($trim.StartsWith('<!--')) {
+                    $body = $trim.Substring(4)
+                    $closeIdx = $body.IndexOf('-->')
+                    $closed = $closeIdx -ge 0
+                    if ($closed) { $body = $body.Substring(0, $closeIdx) }
+                    if ($body.StartsWith(' ')) { $body = $body.Substring(1) }
+                    [void]$current.Lines.Add($body)
+                    $current.HtmlClosed = $closed
+                } elseif (-not $current.HtmlClosed) {
+                    [void]$current.Lines.Add($line)  # old unclosed HTML form
+                }
+            } else {
+                $continuation = $line
+                $token = $current.Prefix.Trim()
+                $stripped = $line.TrimStart()
+                if ($token -and $stripped.StartsWith($token)) {
+                    $continuation = $stripped.Substring($token.Length)
+                    if ($continuation.StartsWith(' ')) { $continuation = $continuation.Substring(1) }
+                }
+                [void]$current.Lines.Add($continuation)
+            }
         }
     }
     $clean = New-Object System.Collections.ArrayList
@@ -77,6 +126,92 @@ function Get-Turns([string]$Content) {
 function Append-Text([string]$Path, [string]$Value) {
     $enc = New-Object System.Text.UTF8Encoding($false)  # utf8, no BOM mid-file
     [System.IO.File]::AppendAllText($Path, $Value, $enc)
+}
+
+function Test-PlaceholderKey([string]$Value) {
+    $v = $Value.Trim().ToLower()
+    if (-not $v) { return $false }
+    $markers = @('paste', 'your_api_key', 'your api key', 'your_key_here',
+                 'api_key_here', 'key_here', 'change_me', 'changeme',
+                 'placeholder', '<your', 'tbd', 'xxxxxxxx')
+    foreach ($marker in $markers) { if ($v.Contains($marker)) { return $true } }
+    return $false
+}
+
+function Get-CommentSuffix([string]$Prefix) {
+    if ($Prefix.Trim() -eq '<!--') { return ' -->' }
+    return ''
+}
+
+function Protect-CommentText([string]$Value) {
+    # Replace maximal runs; replacing pairs individually can leave `--` in
+    # inputs such as `---` and therefore invalidate an HTML comment.
+    return $Value -replace '-{2,}', '- -'
+}
+
+function Complete-Marker([string]$Prefix, [string]$Marker, [string]$Value = '') {
+    $suffix = Get-CommentSuffix $Prefix
+    if ($suffix) { $Value = Protect-CommentText $Value }
+    return ($Prefix + $Marker + ': ' + $Value + $suffix)
+}
+
+function Opening-Answer-Marker([string]$Prefix) {
+    return ($Prefix + 'A: ')
+}
+
+function Neutralize-MarkerLines([string]$Text) {
+    $lines = $Text.Replace("`r`n", "`n").Replace("`r", "`n") -split "`n"
+    $zwsp = [string][char]0x200B
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match '^\s*(#|//|--|<!--)?\s*(Q|Question|You|User|A|Answer|Assistant)\s*:') {
+            $lines[$i] = $zwsp + $lines[$i]
+        }
+    }
+    return [string]::Join("`n", $lines)
+}
+
+function Format-CommentBlock([string]$Text, [string]$Prefix, [string]$Nl) {
+    $normalized = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+    $lines = $normalized -split "`n"
+    $suffix = Get-CommentSuffix $Prefix
+    $formatted = @()
+    foreach ($line in $lines) {
+        if ($suffix) { $line = Protect-CommentText $line }
+        $formatted += ($Prefix + $line + $suffix)
+    }
+    return [string]::Join($Nl, $formatted)
+}
+
+function Question-Marker([string]$Prefix, [string]$Text, [string]$Nl) {
+    $normalized = Neutralize-MarkerLines $Text
+    $normalized = $normalized.Replace("`r`n", "`n").Replace("`r", "`n")
+    $lines = $normalized -split "`n"
+    $first = Complete-Marker $Prefix 'Q' $lines[0]
+    if ($lines.Count -eq 1) { return $first }
+    $suffix = Get-CommentSuffix $Prefix
+    $rest = @()
+    for ($i = 1; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($suffix) { $line = Protect-CommentText $line }
+        $rest += ($Prefix + $line + $suffix)
+    }
+    return ($first + $Nl + [string]::Join($Nl, $rest))
+}
+
+function Format-Answer([string]$Answer, [string]$Prefix, [string]$Nl) {
+    $normalized = Neutralize-MarkerLines $Answer
+    $normalized = $normalized.Replace("`r`n", "`n").Replace("`r", "`n")
+    $lines = $normalized -split "`n"
+    $suffix = Get-CommentSuffix $Prefix
+    $formatted = @()
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        if ($i -gt 0 -and $Prefix) { $line = $Prefix + $line }
+        if ($suffix) { $line = Protect-CommentText $line }
+        if ($suffix) { $line = $line + $suffix }
+        $formatted += $line
+    }
+    return [string]::Join($Nl, $formatted)
 }
 
 $cfg = Read-Config $Config
@@ -100,6 +235,8 @@ if (-not $cfg['route'] -and $provider -notin $knownProviders) { throw "Unknown p
 $spec = if ($defaults.ContainsKey($provider)) { $defaults[$provider] } else { $defaults['openrouter'] }
 $baseUrl = if ($cfg['base_url']) { $cfg['base_url'].TrimEnd('/') } else { $spec.Base }
 $model = if ($cfg['model']) { $cfg['model'] } else { $spec.Model }
+if (-not ([string]$model).Trim()) { throw "Model for $provider is empty." }
+if ($baseUrl -and $baseUrl -notmatch '^https?://') { throw "base_url must start with http:// or https://: $baseUrl" }
 $apiKey = $cfg['api_key']
 if (-not $apiKey -and $spec.Env) { $apiKey = [Environment]::GetEnvironmentVariable($spec.Env) }
 $systemPrompt = if ($cfg['system_prompt']) { $cfg['system_prompt'] } else { 'You are a helpful assistant chatting inside a plain-text file. Answer concisely and clearly.' }
@@ -150,7 +287,7 @@ function Get-ProviderKeys([string]$P, $D) {
 function Resolve-RouteSpecs {
     if ($null -ne $script:RouteSpecs) { return $script:RouteSpecs }
     $timeoutCfg = 300
-    if ($cfg['timeout']) { $t = 0; if ([int]::TryParse([string]$cfg['timeout'], [ref]$t)) { $timeoutCfg = $t } }
+    if ($cfg['timeout']) { $t = 0; if ([int]::TryParse([string]$cfg['timeout'], [ref]$t) -and $t -ge 1) { $timeoutCfg = $t } }
     $entries = @()
     if ($cfg['route']) {
         foreach ($raw in ([string]$cfg['route'] -split ',')) {
@@ -194,16 +331,17 @@ function Resolve-RouteSpecs {
         $d = $defaults[$p]
         $keys = @(Get-ProviderKeys $p $d)
         if ($keys.Count -eq 0 -and $uniq.Count -eq 1 -and $cfg['api_key']) { $keys = @([string]$cfg['api_key']) }
-        $mdl = if ($e.M) { $e.M } elseif ($uniq.Count -eq 1 -and $cfg['model']) { [string]$cfg['model'] } else { $d.Model }
+        $mdl = if ($e.M) { $e.M } elseif ($cfg['model']) { [string]$cfg['model'] } else { $d.Model }
         if ($p -notin @('demo', 'ollama') -and $keys.Count -eq 0) {
             $script:RouteNotes += "route: ${p}:$mdl skipped (no API key; set ${p}_key=/ ${p}_keys=... in config.txt or $($d.Env))"
             continue
         }
         if ($keys.Count -eq 0) { $keys = @('') }
         $to = if (($uniq.Count -gt 1 -or $keys.Count -gt 1) -and -not $cfg['timeout']) { 60 } else { $timeoutCfg }
+        $routeBase = if ($cfg['base_url']) { $baseUrl } else { $d.Base }
         for ($i = 0; $i -lt $keys.Count; $i++) {
             $acct = if ($keys.Count -gt 1) { $i + 1 } else { 0 }
-            $resolved += @{ Provider = $p; Model = $mdl; Base = $d.Base; ApiKey = $keys[$i]; Timeout = $to; EnvName = $d.Env; Account = $acct }
+            $resolved += @{ Provider = $p; Model = $mdl; Base = $routeBase; ApiKey = $keys[$i]; Timeout = $to; EnvName = $d.Env; Account = $acct }
         }
     }
     if ($resolved.Count -eq 0) {
@@ -220,18 +358,59 @@ function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOver
         $last = $Messages[-1].content
         return "[demo mode - no API was called]`nYou asked: $last`n`nThis is a pretend answer so you can test the whole loop offline. To get real answers, copy config.example.txt to config.txt in this folder, paste your API key there, set provider=, save, and run again."
     }
-    if (-not $apiKey) { throw "No API key found for $provider ($model). Set $($Spec.EnvName) or ${provider}_key=/ ${provider}_keys=... in config.txt (see config.example.txt)." }
+    if ($provider -in @('demo', 'ollama')) { $apiKey = '' }
+    if ($apiKey -and (Test-PlaceholderKey $apiKey)) { throw "$provider API key is still a placeholder; replace it with a real key." }
+    if (-not $apiKey -and $provider -notin @('demo', 'ollama')) { throw "No API key found for $provider ($model). Set $($Spec.EnvName) or ${provider}_key=/ ${provider}_keys=... in config.txt (see config.example.txt)." }
+    $temperature = 0.7
+    $parsedTemp = 0.0
+    $validTemp = $false
+    if ($cfg['temperature']) {
+        $validTemp = [double]::TryParse([string]$cfg['temperature'], [ref]$parsedTemp)
+        if ($validTemp) { $validTemp = -not [double]::IsNaN($parsedTemp) -and -not [double]::IsInfinity($parsedTemp) }
+    }
+    if ($validTemp) {
+        $maxTemp = if ($provider -eq 'anthropic') { 1.0 } else { 2.0 }
+        $temperature = [Math]::Max(0.0, [Math]::Min($parsedTemp, $maxTemp))
+    }
+    $maxTokens = 1024
+    $parsedTokens = 0
+    if ($cfg['max_tokens'] -and [int]::TryParse([string]$cfg['max_tokens'], [ref]$parsedTokens) -and $parsedTokens -gt 0) {
+        $maxTokens = $parsedTokens
+    }
     if ($provider -eq 'anthropic') {
         $msgs = foreach ($m in $Messages) { @{ role = $m.role; content = $m.content } }
-        $body = @{ model = $model; max_tokens = 1024; system = $effectiveSystem; messages = @($msgs) } | ConvertTo-Json -Depth 10
+        $body = @{ model = $model; max_tokens = $maxTokens; system = $effectiveSystem; messages = @($msgs); temperature = $temperature; stream = $false } | ConvertTo-Json -Depth 10
         $resp = Invoke-RestMethod -Method Post -Uri $baseUrl -TimeoutSec $Spec.Timeout `
             -Headers @{ 'x-api-key' = $apiKey; 'anthropic-version' = '2023-06-01' } -ContentType 'application/json' -Body $body
         return (($resp.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join '')
     }
     $all = @(@{ role = 'system'; content = $effectiveSystem }) + @($Messages)
-    $body = @{ model = $model; messages = $all } | ConvertTo-Json -Depth 10
+    $payload = @{ model = $model; messages = $all; temperature = $temperature; stream = $false }
+    if ($cfg['max_tokens']) { $payload['max_tokens'] = $maxTokens }
+    # Optional direct-answer mode, kept in sync with chat.py.  NVIDIA NIM
+    # uses its chat template; OpenRouter uses its normalized reasoning field.
+    $reasoning = ([string]$cfg['reasoning']).Trim().ToLower()
+    if ($reasoning -in @('off', 'none', 'false', '0')) { $reasoning = 'none' }
+    elseif ($reasoning -in @('on', 'true', 'yes', '1')) { $reasoning = 'on' }
+    if ($reasoning -and $reasoning -notin @('none', 'on', 'low', 'minimal', 'medium', 'high', 'xhigh', 'max')) {
+        throw 'reasoning must be off/none, on, or an effort: low, minimal, medium, high, xhigh, max'
+    }
+    if ($reasoning) {
+        if ($provider -eq 'nvidia') {
+            if ($reasoning -notin @('none', 'on')) { throw 'NVIDIA NIM supports reasoning=off/none or on; use an OpenRouter model for effort levels' }
+            $payload['chat_template_kwargs'] = @{ enable_thinking = ($reasoning -eq 'on') }
+        } elseif ($provider -eq 'openrouter') {
+            if ($reasoning -eq 'on') { $payload['reasoning'] = @{ enabled = $true } }
+            else { $payload['reasoning'] = @{ effort = $reasoning } }
+        } else {
+            throw 'reasoning= is only supported for OpenRouter and NVIDIA NIM'
+        }
+    }
+    $body = $payload | ConvertTo-Json -Depth 10
+    $headers = @{}
+    if ($apiKey) { $headers['Authorization'] = "Bearer $apiKey" }
     $resp = Invoke-RestMethod -Method Post -Uri "$baseUrl/chat/completions" -TimeoutSec $Spec.Timeout `
-        -Headers @{ Authorization = "Bearer $apiKey" } -ContentType 'application/json' -Body $body
+        -Headers $headers -ContentType 'application/json' -Body $body
     return $resp.choices[0].message.content
 }
 
@@ -242,6 +421,18 @@ function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOver
 # failures (401/402/403/429) skip that account's remaining entries;
 # unreachable hosts skip the provider (mirrors chat.py).
 function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
+    $Messages = @($Messages)
+    $maxTurns = 20
+    if ($cfg.ContainsKey('max_turns')) {
+        $parsedTurns = 0
+        if ([int]::TryParse([string]$cfg['max_turns'], [ref]$parsedTurns) -and $parsedTurns -ge 0) {
+            $maxTurns = $parsedTurns
+        }
+    }
+    if ($maxTurns -gt 0 -and $Messages.Count -gt $maxTurns) {
+        $start = $Messages.Count - $maxTurns
+        $Messages = @($Messages[$start..($Messages.Count - 1)])
+    }
     # Merge consecutive same-role turns + cap total history size
     # (mirrors chat.py build_messages: some APIs require alternating
     # roles, and a weeks-old chat file must not outgrow every context).
@@ -257,8 +448,19 @@ function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
         if ($total -le 120000) { break }
         $merged = @($merged[1..($merged.Count - 1)])
     }
-    while ($merged.Count -gt 1 -and $merged[0].role -eq 'assistant') {
-        $merged = @($merged[1..($merged.Count - 1)])
+    while ($merged.Count -gt 0 -and $merged[0].role -eq 'assistant') {
+        if ($merged.Count -eq 1) { $merged = @() }
+        else { $merged = @($merged[1..($merged.Count - 1)]) }
+    }
+    for ($i = 0; $i -lt $merged.Count; $i++) {
+        $text = [string]$merged[$i].content
+        if ($text.Length -gt 120000) {
+            $marker = "`n`n[... truncated to fit the context limit ...]"
+            $keep = 120000 - $marker.Length
+            $head = [int]($keep / 2)
+            $tail = $keep - $head
+            $merged[$i].content = $text.Substring(0, $head) + $marker + $text.Substring($text.Length - $tail)
+        }
     }
     $Messages = $merged
     $specs = @(Resolve-RouteSpecs)
@@ -297,24 +499,82 @@ function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
 }
 
 # --- pipe mode (VSCode extension): JSON in on stdin, JSONL out ---------
+function Get-RequestString([object]$Request, [string]$Name) {
+    $property = $Request.PSObject.Properties[$Name]
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    if ($property.Value -isnot [string]) { throw "Pipe field '$Name' must be a string." }
+    return [string]$property.Value
+}
+
+function Remove-CodeFences([string]$Answer) {
+    $normalized = $Answer.Replace("`r`n", "`n").Replace("`r", "`n")
+    $a = $normalized.Trim()
+    if (-not $a.StartsWith('```')) { return $normalized }
+    $languages = @('python','py','javascript','js','typescript','ts','bash','sh','shell',
+                   'json','html','xml','cpp','c','java','go','rust','ruby','sql','text',
+                   'plaintext','markdown','md','yaml','yml','php','csharp','cs','swift','kotlin','lua','r')
+    $nlIdx = $a.IndexOf("`n")
+    if ($nlIdx -ge 0) {
+        $first = $a.Substring(0, $nlIdx).Trim()
+        $rest = $a.Substring($nlIdx + 1)
+        if ($first.Length -gt 6 -and $first.EndsWith('```')) {
+            $a = $first.Substring(3, $first.Length - 6).Trim()
+            if ($rest) { $a += "`n" + $rest }
+        } elseif ($rest.Trim()) {
+            $a = $rest
+        } else {
+            $body = $first.Substring(3).Trim()
+            $parts = @($body -split '\s+', 2)
+            if ($parts.Count -eq 2 -and $languages -contains $parts[0].ToLower()) { $a = $parts[1] }
+            elseif ($parts.Count -eq 1 -and $languages -contains $parts[0].ToLower()) { $a = '' }
+            else { $a = $body }
+            if ($rest) { $a += "`n" + $rest }
+        }
+    } else {
+        $body = $a.Substring(3)
+        if ($body.EndsWith('```') -and $body.Length -ge 3) { $body = $body.Substring(0, $body.Length - 3) }
+        $body = $body.Trim()
+        $parts = @($body -split '\s+', 2)
+        if ($parts.Count -eq 2 -and $languages -contains $parts[0].ToLower()) { $body = $parts[1] }
+        elseif ($parts.Count -eq 1 -and $languages -contains $parts[0].ToLower()) { $body = '' }
+        $a = $body
+    }
+    if ($a.TrimEnd().EndsWith('```')) {
+        $a = $a.TrimEnd()
+        $a = $a.Substring(0, $a.Length - 3)
+    }
+    return $a.TrimEnd()
+}
+
+# --- pipe mode (VSCode extension): JSON in on stdin, JSONL out ---------
 if ($Pipe) {
     try {
         $raw = [Console]::In.ReadToEnd()
         $req = $raw | ConvertFrom-Json
-        $mode = if ($req.mode) { [string]$req.mode } else { 'pending' }
+        if ($null -eq $req -or $req -is [System.Array] -or $req -is [string] -or $req -is [ValueType]) {
+            throw 'Pipe request must be a JSON object.'
+        }
+        $mode = Get-RequestString $req 'mode'
+        if (-not $mode) { $mode = 'pending' }
+        if ($mode -notin @('pending', 'text', 'complete')) { throw "Unknown pipe mode '$mode'." }
+        $content = Get-RequestString $req 'content'
         $sysOverride = $null
         $messages = @()
         if ($mode -eq 'complete') {
             $sysOverride = 'You are a code completion engine inside a text editor. Output ONLY the completed code: no explanations, no markdown fences, no commentary. Match the style and indentation of the surrounding code.'
-            $instr = if ($req.instruction) { [string]$req.instruction } else { 'Complete the code.' }
+            $instr = Get-RequestString $req 'instruction'
+            if (-not $instr.Trim()) { $instr = 'Complete the code.' }
+            if ($instr.Length -gt 4000) { $instr = $instr.Substring(0, 4000) }
             $parts = @()
-            if ($req.fileName) { $parts += "File: $($req.fileName)" }
+            $fileName = Get-RequestString $req 'fileName'
+            if ($fileName.Length -gt 500) { $fileName = $fileName.Substring(0, 500) }
+            if ($fileName) { $parts += "File: $fileName" }
             $parts += "Instruction: $instr"
-            $codeBefore = if ($req.codeBefore) { [string]$req.codeBefore } else { '' }
+            $codeBefore = Get-RequestString $req 'codeBefore'
             if ($codeBefore.Length -gt 8000) { $codeBefore = $codeBefore.Substring($codeBefore.Length - 8000) }
-            $selText = if ($req.selection) { [string]$req.selection } else { '' }
+            $selText = Get-RequestString $req 'selection'
             if ($selText.Length -gt 12000) { $selText = $selText.Substring(0, 6000) + "`n# ... [selection truncated] ...`n" + $selText.Substring($selText.Length - 6000) }
-            $codeAfter = if ($req.codeAfter) { [string]$req.codeAfter } else { '' }
+            $codeAfter = Get-RequestString $req 'codeAfter'
             if ($codeAfter.Length -gt 4000) { $codeAfter = $codeAfter.Substring(0, 4000) }
             if ($codeBefore) { $parts += "--- code before the cursor/selection ---`n$codeBefore" }
             if ($selText) { $parts += "--- code to complete or rewrite ---`n$selText" }
@@ -323,24 +583,24 @@ if ($Pipe) {
             $parts += 'Output only the code, nothing else.'
             $messages = @(@{ role = 'user'; content = ($parts -join "`n`n") })
         } elseif ($mode -eq 'text') {
-            if (-not $req.text -or -not ([string]$req.text).Trim()) { throw 'text/question is empty' }
-            foreach ($t in @(Get-Turns ([string]$req.content))) { $messages += @{ role = $t.Role; content = $t.Text } }
-            $messages += @{ role = 'user'; content = ([string]$req.text).Trim() }
+            $question = Get-RequestString $req 'text'
+            if (-not $question.Trim()) { throw 'text/question is empty' }
+            foreach ($t in @(Get-Turns $content)) { $messages += @{ role = $t.Role; content = $t.Text } }
+            $messages += @{ role = 'user'; content = $question.Trim() }
         } else {
-            $turns2 = @(Get-Turns ([string]$req.content))
+            $turns2 = @(Get-Turns $content)
             if ($turns2.Count -eq 0 -or $turns2[-1].Role -ne 'user') { throw "No unanswered Q: found in this file. Add a line like 'Q: your question' first." }
             foreach ($t in $turns2) { $messages += @{ role = $t.Role; content = $t.Text } }
         }
-        $answer = Invoke-Chat $messages $sysOverride
-        if ($mode -eq 'complete' -and $answer) {
-            $a = ([string]$answer).Trim()
-            if ($a.StartsWith('```')) {
-                $nlIdx = $a.IndexOf("`n")
-                if ($nlIdx -ge 0) { $a = $a.Substring($nlIdx + 1) }
-            }
-            if ($a.TrimEnd().EndsWith('```')) { $a = $a.TrimEnd(); $a = $a.Substring(0, $a.Length - 3) }
-            $answer = $a.TrimEnd()
+        $answer = [string](Invoke-Chat $messages $sysOverride)
+        if ($mode -eq 'complete') {
+            # Completion is source code, not chat protocol; marker-like
+            # lines must remain byte-for-byte code (apart from fences/EOLs).
+            $answer = Remove-CodeFences $answer
+        } else {
+            $answer = Neutralize-MarkerLines $answer
         }
+        if (-not $answer.Trim()) { throw 'empty response from the model' }
         @{ type = 'delta'; text = $answer } | ConvertTo-Json -Compress
         @{ type = 'done' } | ConvertTo-Json -Compress
     } catch {
@@ -351,63 +611,104 @@ if ($Pipe) {
 }
 
 # --- main ---------------------------------------------------------------
-if ($Text -ne $null -and -not $Text.Trim()) { throw '--Text is empty.' }
-if (-not $File -and -not $Text) { throw "Usage: chat.ps1 [-Text QUESTION] chat.txt" }
+if ($textProvided -and -not $Text.Trim()) { throw '--Text is empty.' }
+if (-not $File -and -not $textProvided) { throw "Usage: chat.ps1 [-Text QUESTION] chat.txt" }
 
 $content = ''
-if ($File -and (Test-Path -LiteralPath $File)) { $content = Get-Content -LiteralPath $File -Raw -Encoding UTF8 }
-if ($null -eq $content) { $content = '' }  # Get-Content -Raw returns $null for empty files on PS 5.1
+if ($File) {
+    if (-not (Test-Path -LiteralPath $File)) {
+        if (-not $textProvided) { throw "file not found: $File" }
+    } else {
+        try { $content = Get-Content -LiteralPath $File -Raw -Encoding UTF8 }
+        catch { throw "cannot read ${File}: $($_.Exception.Message)" }
+    }
+}
+if ($null -eq $content) { $content = '' }
 $nl = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
 $turns = @(Get-Turns $content)
 
 $extCommentPrefix = @{
-    '.py'='# '; '.sh'='# '; '.rb'='# '; '.pl'='# '; '.yaml'='# '; '.yml'='# '
-    '.js'='// '; '.mjs'='// '; '.ts'='// '; '.java'='// '; '.c'='// '; '.cpp'='// '
-    '.cs'='// '; '.go'='// '; '.rs'='// '; '.php'='// '
-    '.sql'='-- '; '.lua'='-- '; '.hs'='-- '
-    '.html'='<!-- '; '.xml'='<!-- '
+    '.py'='# '; '.pyw'='# '; '.pyi'='# '; '.sh'='# '; '.bash'='# '; '.zsh'='# '; '.ksh'='# '
+    '.ps1'='# '; '.psm1'='# '; '.psd1'='# '; '.rb'='# '; '.pl'='# '; '.pm'='# '; '.r'='# '
+    '.yaml'='# '; '.yml'='# '; '.js'='// '; '.mjs'='// '; '.cjs'='// '; '.ts'='// '; '.tsx'='// '; '.jsx'='// '
+    '.java'='// '; '.c'='// '; '.cc'='// '; '.cpp'='// '; '.cxx'='// '; '.h'='// '; '.hh'='// '; '.hpp'='// '; '.hxx'='// '
+    '.cs'='// '; '.go'='// '; '.rs'='// '; '.php'='// '; '.swift'='// '; '.kt'='// '; '.scala'='// '
+    '.sql'='-- '; '.lua'='-- '; '.hs'='-- '; '.html'='<!-- '; '.htm'='<!-- '; '.xml'='<!-- '
 }
-$cp = ''
-if ($Text) {
-    for ($i = $turns.Count - 1; $i -ge 0; $i--) { if ($turns[$i].Prefix) { $cp = $turns[$i].Prefix; break } }
-    if (-not $cp -and $File) {
-        $ext = [System.IO.Path]::GetExtension($File).ToLower()
-        if ($extCommentPrefix.ContainsKey($ext)) { $cp = $extCommentPrefix[$ext] }
+function Get-DefaultCommentPrefix([string]$Path) {
+    $ext = [System.IO.Path]::GetExtension($Path).ToLower()
+    if ($extCommentPrefix.ContainsKey($ext)) { return $extCommentPrefix[$ext] }
+    if (-not $ext) {
+        $basename = [System.IO.Path]::GetFileName($Path).ToLower()
+        if ($basename -in @('dockerfile', 'containerfile', 'makefile', 'gnumakefile')) { return '# ' }
     }
+    return ''
+}
+
+$cp = ''
+$messages = @()
+if ($textProvided) {
+    for ($i = $turns.Count - 1; $i -ge 0; $i--) {
+        if ($turns[$i].Prefix) { $cp = $turns[$i].Prefix; break }
+    }
+    if (-not $cp -and $File) { $cp = Get-DefaultCommentPrefix $File }
+    $safeText = Neutralize-MarkerLines $Text.Trim()
     $prefix = ''
-    if ($content -and -not $content.EndsWith($nl + $nl)) { $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl } }
-    $prefix += "${cp}Q: $($Text.Trim())$nl$nl${cp}A: "
-    $messages = @()
+    if ($content -and -not $content.EndsWith($nl + $nl)) {
+        $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl }
+    }
+    $prefix += (Question-Marker $cp $safeText $nl) + $nl + $nl + (Opening-Answer-Marker $cp)
     foreach ($t in $turns) { $messages += @{ role = $t.Role; content = $t.Text } }
-    $messages += @{ role = 'user'; content = $Text.Trim() }
+    $messages += @{ role = 'user'; content = $safeText }
 } else {
     if ($turns.Count -eq 0 -or $turns[-1].Role -ne 'user') {
-        if ($IfPending) { exit 0 }  # watcher mode: nothing to do is success
+        if ($IfPending) { exit 0 }
         throw "Nothing to answer: no unanswered 'Q:' found in $File. Type a question after 'Q:' first."
     }
     $cp = if ($turns[-1].Prefix) { $turns[-1].Prefix } else { '' }
+    if (-not $cp -and $File) {
+        $codePrefix = Get-DefaultCommentPrefix $File
+        if ($codePrefix) {
+            $hint = $codePrefix.Trim()
+            throw "Use '$hint Q: ...' for the question in this code file; a bare Q: is only valid in text/Markdown files."
+        }
+    }
     $prefix = ''
-    if ($content -and -not $content.EndsWith($nl + $nl)) { $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl } }
-    $prefix += "${cp}A: "
-    $messages = @()
+    if ($content -and -not $content.EndsWith($nl + $nl)) {
+        $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl }
+    }
+    $prefix += Opening-Answer-Marker $cp
     foreach ($t in $turns) { $messages += @{ role = $t.Role; content = $t.Text } }
 }
 
 if (-not $File) {
-    Write-Output (Invoke-Chat $messages)
-    exit 0
+    try { Write-Output (Invoke-Chat $messages); exit 0 }
+    catch { Write-Error $_.Exception.Message; exit 1 }
 }
 
-Append-Text $File $prefix
+$headAppended = $false
+$answerAppended = $false
 try {
+    Append-Text $File $prefix
+    $headAppended = $true
     $rawAnswer = Invoke-Chat $messages
     $answer = if ($null -eq $rawAnswer) { '' } else { ([string]$rawAnswer).TrimEnd() }
-    if (-not $answer) { $answer = '(empty response from the model)' }
-    $answer = $answer -replace "`r`n", "`n"
-    $formatted = if ($cp) { (($answer -split "`n") -join ($nl + $cp)) } else { $answer -replace "`n", $nl }
-    Append-Text $File ($formatted + $nl + $nl + $cp + 'Q: ')
+    if (-not $answer.Trim()) { $answer = '(empty response from the model)' }
+    $formatted = Format-Answer $answer $cp $nl
+    Append-Text $File $formatted
+    $answerAppended = $true
+    Append-Text $File ($nl + $nl + (Complete-Marker $cp 'Q'))
     Write-Output "Answered in $File via $provider ($model)"
 } catch {
-    Append-Text $File ("$nl$nl${cp}(error: $($_.Exception.Message))$nl$nl${cp}" + 'Q: ')
+    # Invoke-Chat is non-streaming, so an error before the answer append
+    # leaves only the opening A: head.  Close an HTML head before adding the
+    # formatted multiline error and a fresh Q: scaffold.
+    $suffix = Get-CommentSuffix $cp
+    if ($headAppended -and -not $answerAppended -and $suffix) {
+        try { Append-Text $File $suffix } catch {}
+    }
+    $safeError = Neutralize-MarkerLines $_.Exception.Message
+    $errorBlock = Format-CommentBlock ("(error: $safeError)") $cp $nl
+    try { Append-Text $File ($nl + $nl + $errorBlock + $nl + $nl + (Complete-Marker $cp 'Q')) } catch {}
     throw
 }

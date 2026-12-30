@@ -27,24 +27,51 @@ Follow top to bottom, once. Afterwards it's just: *plug in → type `Q:` → sav
    looks for the same relative path on any drive letter, so don't rearrange
    it later (or re-run Step 5 after moving).
 
-## 3. Get your free keys (2 minutes, no card)
-**OpenRouter (×3 accounts = ×3 daily quota — optional but recommended):**
-1. Sign up at <https://openrouter.ai> → **Keys** → **Create Key** → copy it (`sk-or-…`).
-2. For accounts 2 and 3: create separate OpenRouter accounts (different emails) and make a key in each.
+### Your exFAT pendrive: Windows and Linux commands
 
-**NVIDIA (your backup):** sign up at <https://build.nvidia.com> → your name/settings → **API Keys** → generate (`nvapi-…`). Free for prototyping, no credits needed.
+Replace `E:` or the mount path below with the drive/mount your computer actually uses. The folder name `PendriveAI` must stay together; do not split the files across folders.
 
-## 4. Write `config.txt` (your keys live here)
-In the pendrive folder, copy `config.example.txt` → rename the copy to **`config.txt`**, open it, and make it look like this:
+**Windows** (first-time setup; `E:\PendriveAI` is an example):
 
-```ini
-provider=free
-openrouter_key=KEY_FROM_ACCOUNT_1
-openrouter_keys=KEY_FROM_ACCOUNT_2,KEY_FROM_ACCOUNT_3
-nvidia_key=nvapi-...
+```bat
+cd /d E:\PendriveAI
+copy config.example.txt config.txt
+install.bat
+start.bat --demo chat.txt
 ```
 
-(That's it. `provider=free` = try OpenRouter's free router, then specific free models, then NVIDIA — switching accounts automatically when one hits its 50/day cap.)
+Edit `config.txt` with your keys before using real APIs. For VSCode, reload the window once after `install.bat`; for the zero-install watcher, run `watch.bat` (or `watch-quiet.bat`) and stop it with `stop-watch.bat` before safely ejecting the stick.
+
+**Linux** (replace the mount point with the one shown by your file manager):
+
+```sh
+cd /media/$USER/PendriveAI    # or /run/media/$USER/PendriveAI, /mnt/...
+cp -n config.example.txt config.txt
+sh install.sh
+sh start.sh --demo chat.txt
+```
+
+Edit `config.txt` with your keys before using real APIs. For the zero-install watcher, run `sh watch.sh` (or `sh watch-quiet.sh`); stop it with `sh stop-watch.sh` before unmounting. If the stick is mounted elsewhere, use that path instead of guessing a drive name.
+
+## 3. Get your free keys (three OpenRouter keys + NVIDIA)
+Use your three existing OpenRouter keys, or create keys at <https://openrouter.ai> → **Keys** → **Create Key** (`sk-or-…`). The three keys are configured as fallback accounts; **OpenRouter's current limits documentation says additional accounts/API keys do not increase its global rate limits**, so do not expect three times the quota.
+
+For NVIDIA, sign up at <https://build.nvidia.com> → your name/settings → **API Keys** → generate (`nvapi-…`). The hosted endpoint is for prototyping/research; do not put confidential or personal data in prompts.
+
+## 4. Write `config.txt` (your keys live here)
+In the pendrive folder, copy `config.example.txt` → rename the copy to **`config.txt`**. For your three OpenRouter keys plus NVIDIA, use this pinned fast route:
+
+```ini
+route=openrouter:particle-ai/particle-1:free,openrouter:nvidia/nemotron-3.5-lightning:free,nvidia:nvidia/nemotron-3.5-lightning-30b-a3b
+openrouter_key=OPENROUTER_KEY_1
+openrouter_keys=OPENROUTER_KEY_2,OPENROUTER_KEY_3
+nvidia_key=NVIDIA_KEY
+reasoning=off
+```
+
+`reasoning=off` asks OpenRouter for no reasoning and NVIDIA NIM for `enable_thinking=false`. Use this pinned route rather than `provider=free` when disabling reasoning: some other free models require reasoning and can reject it. If you prefer the original adaptive chain, use `provider=free` and omit `reasoning=off`.
+
+To test the file format without using any API, temporarily run `start.bat --demo chat.txt` on Windows or `sh start.sh --demo chat.txt` on Linux/macOS, then remove that override.
 
 > 🔐 **Safety:** keys sit in plain text in `config.txt` on the stick. Use free-tier keys only, never share this folder, and if you lose the pendrive, delete those keys from the websites and make new ones.
 
