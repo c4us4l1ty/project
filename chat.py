@@ -551,10 +551,13 @@ def routed_stream(specs, messages_factory, notes=()):
                         held = []
                     continue
                 yield chunk
-        except UsageError as e:
+        except Exception as e:
+            # Any pre-content failure (HTTP status, timeout surfacing as
+            # a raw socket error, malformed chunk, ...) falls through to
+            # the next entry; post-content failures still propagate.
             if produced:
                 raise
-            msg = str(e)
+            msg = str(e) or repr(e)
             if any(code in msg for code in ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 429")):
                 dead_accounts[account_id] = msg.splitlines()[0]
             elif "Could not reach" in msg and "timed out" not in msg:
@@ -646,6 +649,11 @@ def build_messages(turns, spec, extra_user_text=None):
         history.append({"role": "user", "text": extra_user_text})
     if spec["max_turns"] and len(history) > spec["max_turns"]:
         history = history[-spec["max_turns"]:]
+    # Total-size guard: a weeks-old chat file must not grow past every
+    # model's context window forever (that failure is unrecoverable --
+    # we always send the whole history). Drop oldest turns first.
+    while len(history) > 1 and sum(len(t["text"]) for t in history) > 120_000:
+        history = history[1:]
     while history and history[0]["role"] == "assistant":
         history = history[1:]  # chat APIs require the first message to be a user turn
     messages = []
@@ -1023,8 +1031,12 @@ def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
                 fh.flush()
             if not got_any:
                 fh.write("(empty response from the model)")
-        except UsageError as e:
+        except Exception as e:
+            # Record the failure in the file (any exception type, not
+            # just UsageError) and leave the next-question scaffold so
+            # the file stays reusable; then propagate.
             fh.write(f"{nl}{nl}{comment_prefix}(error: {e})")
+            fh.write(f"{nl}{nl}{comment_prefix}Q: ")
             fh.flush()
             raise
         fh.write(f"{nl}{nl}{comment_prefix}Q: ")

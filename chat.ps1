@@ -242,6 +242,25 @@ function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOver
 # failures (401/402/403/429) skip that account's remaining entries;
 # unreachable hosts skip the provider (mirrors chat.py).
 function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
+    # Merge consecutive same-role turns + cap total history size
+    # (mirrors chat.py build_messages: some APIs require alternating
+    # roles, and a weeks-old chat file must not outgrow every context).
+    $merged = @()
+    foreach ($m in $Messages) {
+        if ($merged.Count -gt 0 -and $merged[-1].role -eq $m.role) {
+            $merged[-1].content = $merged[-1].content + "`n`n" + $m.content
+        } else { $merged += $m }
+    }
+    while ($merged.Count -gt 1) {
+        $total = 0
+        foreach ($m in $merged) { $total += ([string]$m.content).Length }
+        if ($total -le 120000) { break }
+        $merged = @($merged[1..($merged.Count - 1)])
+    }
+    while ($merged.Count -gt 1 -and $merged[0].role -eq 'assistant') {
+        $merged = @($merged[1..($merged.Count - 1)])
+    }
+    $Messages = $merged
     $specs = @(Resolve-RouteSpecs)
     if (-not $Pipe) {
         foreach ($n in $script:RouteNotes) { Write-Warning $n }
@@ -291,10 +310,16 @@ if ($Pipe) {
             $parts = @()
             if ($req.fileName) { $parts += "File: $($req.fileName)" }
             $parts += "Instruction: $instr"
-            if ($req.codeBefore) { $parts += "--- code before the cursor/selection ---`n$($req.codeBefore)" }
-            if ($req.selection) { $parts += "--- code to complete or rewrite ---`n$($req.selection)" }
+            $codeBefore = if ($req.codeBefore) { [string]$req.codeBefore } else { '' }
+            if ($codeBefore.Length -gt 8000) { $codeBefore = $codeBefore.Substring($codeBefore.Length - 8000) }
+            $selText = if ($req.selection) { [string]$req.selection } else { '' }
+            if ($selText.Length -gt 12000) { $selText = $selText.Substring(0, 6000) + "`n# ... [selection truncated] ...`n" + $selText.Substring($selText.Length - 6000) }
+            $codeAfter = if ($req.codeAfter) { [string]$req.codeAfter } else { '' }
+            if ($codeAfter.Length -gt 4000) { $codeAfter = $codeAfter.Substring(0, 4000) }
+            if ($codeBefore) { $parts += "--- code before the cursor/selection ---`n$codeBefore" }
+            if ($selText) { $parts += "--- code to complete or rewrite ---`n$selText" }
             else { $parts += "--- code to continue from the cursor ---`n(output code that continues immediately from here)" }
-            if ($req.codeAfter) { $parts += "--- code after (context only; do not repeat it) ---`n$($req.codeAfter)" }
+            if ($codeAfter) { $parts += "--- code after (context only; do not repeat it) ---`n$codeAfter" }
             $parts += 'Output only the code, nothing else.'
             $messages = @(@{ role = 'user'; content = ($parts -join "`n`n") })
         } elseif ($mode -eq 'text') {

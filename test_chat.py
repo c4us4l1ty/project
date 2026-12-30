@@ -571,6 +571,36 @@ class TestFreeRouting(unittest.TestCase):
         self.assertEqual(specs[0]["name"], "openai")
 
 
+    def test_routed_stream_falls_back_on_unexpected_exception(self):
+        calls = []
+        specs, _notes = self.resolve({
+            "route": "openrouter:openrouter/free,nvidia:meta/llama-3.3-70b-instruct",
+            "openrouter_key": "sk-or", "nvidia_key": "nvapi"})
+
+        def fake_make_stream(spec, messages):
+            calls.append(spec["name"])
+            if spec["name"] == "openrouter":
+                raise RuntimeError("socket exploded")  # not a UsageError
+                yield
+            yield "recovered"
+
+        with unittest.mock.patch.object(chat, "make_stream", fake_make_stream):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "recovered")
+        self.assertEqual(calls, ["openrouter", "nvidia"])
+
+    def test_build_messages_total_char_cap_drops_oldest(self):
+        spec = chat.resolve_provider({"provider": "demo", "max_turns": "0"})
+        turns = [
+            {"role": "user", "text": "u" * 70_000},
+            {"role": "assistant", "text": "a" * 70_000},
+            {"role": "user", "text": "now?"},
+        ]
+        messages = chat.build_messages(turns, spec)
+        # Oldest dropped for size, then leading assistant dropped too.
+        self.assertEqual(messages, [{"role": "user", "content": "now?"}])
+
+
 class TestMultiAccount(unittest.TestCase):
     """Several API keys per provider (accounts): expansion + failover."""
 
@@ -955,6 +985,26 @@ class TestLinuxAutostart(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             for path in (desktop, helper, rel):
                 self.assertFalse(os.path.exists(path), path)
+
+
+    def test_answer_into_file_records_unexpected_errors_with_scaffold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("Q: hi\n")
+
+            def boom():
+                yield "partial"
+                raise RuntimeError("boom")
+
+            with self.assertRaises(RuntimeError):
+                chat.answer_into_file(path, "\nA: ", boom, "\n", "")
+            with open(path, encoding="utf-8") as fh:
+                content = fh.read()
+            self.assertIn("(error: boom)", content)
+            self.assertTrue(content.rstrip().endswith("Q:"), content)
+            # ...and the file stays parseable with no phantom pending turn
+            self.assertIsNone(chat.pending_turn(chat.parse_turns(content)))
 
 
 class TestCommentMarkers(unittest.TestCase):
