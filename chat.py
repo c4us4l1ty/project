@@ -477,6 +477,15 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
             if (len(uniq) > 1 or len(keys) > 1) and not cfg.get("timeout"):
                 spec["timeout"] = 60  # fail fast per entry; the chain is the safety net
             specs.append(spec)
+    # Aliases can duplicate an entry (route=chatgpt:x,openai:x): drop exact
+    # repeats so one account is never billed twice for the same attempt.
+    deduped, seen_specs = [], set()
+    for spec in specs:
+        dedupe_key = (spec["name"], spec["model"], spec.get("api_key") or "")
+        if dedupe_key not in seen_specs:
+            seen_specs.add(dedupe_key)
+            deduped.append(spec)
+    specs = deduped
     if not specs:
         raise UsageError(
             "route: no usable provider/model entries.\n"
@@ -1012,8 +1021,16 @@ def answer_pending_file(path, stream_for):
     """Answer the pending Q: in `path` if there is one. Returns True if
     an answer was appended. UsageError/OSError propagate (answer_into_
     file records the error inside the file first, like the CLI path)."""
-    with open(path, encoding="utf-8-sig") as fh:
-        content = fh.read()
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            content = fh.read()
+    except UnicodeDecodeError:
+        # Legacy Windows editors (Notepad ANSI) may write cp1252; the
+        # watcher should still answer rather than skip forever. We only
+        # append, never rewrite existing bytes, so replacement chars in
+        # the parsed copy cannot corrupt the user's file.
+        with open(path, "rb") as fh:
+            content = fh.read().decode("utf-8", "replace")
     nl = detect_newline(content)
     turns = parse_turns(content)
     pending = pending_turn(turns)
@@ -1033,6 +1050,12 @@ def default_watch_roots(cfg, extra=()):
 
     def add(candidate):
         candidate = os.path.expandvars(os.path.expanduser(str(candidate).strip()))
+        if candidate and not os.path.isabs(candidate):
+            # Relative watch= paths are relative to the config file's
+            # folder (the pendrive), not wherever the watcher was launched.
+            base = os.path.dirname(os.path.abspath(cfg["_config_path"])) if cfg.get("_config_path") else None
+            if base:
+                candidate = os.path.join(base, candidate)
         if candidate and os.path.isdir(candidate) and candidate not in roots:
             roots.append(candidate)
 
@@ -1047,37 +1070,87 @@ def default_watch_roots(cfg, extra=()):
     return roots
 
 
-def iter_watch_files(roots):
-    """Yield candidate text/code files under roots (junk dirs pruned)."""
+def _iter_watch_file_sigs(roots):
+    """Yield (path, signature) for candidate files under roots, one
+    stat per file (scandir). Junk/hidden dirs pruned; dotfiles and
+    editor temp files (~$..., .DS_Store) skipped; oversized skipped."""
     allowed = set(EXT_COMMENT_PREFIX) | {".txt", ".md", ".markdown", ".text", ".log", ""}
     for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [
-                d for d in dirnames
-                if d not in WATCH_EXCLUDE_DIRS and not d.startswith(".")
-            ]
-            for name in filenames:
-                if os.path.splitext(name)[1].lower() not in allowed:
-                    continue
-                path = os.path.join(dirpath, name)
+        stack = [root]
+        while stack:
+            dirpath = stack.pop()
+            try:
+                entries = list(os.scandir(dirpath))
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
                 try:
-                    if os.path.getsize(path) > WATCH_MAX_BYTES:
+                    if entry.is_dir(follow_symlinks=False):
+                        if name not in WATCH_EXCLUDE_DIRS and not name.startswith("."):
+                            stack.append(entry.path)
                         continue
+                    if name.startswith(".") or name.startswith("~$"):
+                        continue
+                    if not entry.is_file():
+                        continue
+                    if os.path.splitext(name)[1].lower() not in allowed:
+                        continue
+                    st = entry.stat()
+                    if st.st_size > WATCH_MAX_BYTES:
+                        continue
+                    yield entry.path, (st.st_mtime_ns, st.st_size)
                 except OSError:
                     continue
-                yield path
 
 
-def _file_signature(path):
+def iter_watch_files(roots):
+    """Yield candidate text/code files under roots (junk dirs pruned)."""
+    for path, _sig in _iter_watch_file_sigs(roots):
+        yield path
+
+
+def append_watch_log(path, message, max_bytes=1_000_000):
+    """Append one line to the quiet-mode log, rotating once past max_bytes
+    (a pendrive watcher can run for weeks; the log must not grow forever).
+    Never raises: logging must not kill the watcher."""
     try:
-        st = os.stat(path)
+        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".old")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(message + "\n")
     except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_size)
+        pass
+
+
+def _acquire_watch_lock(path, log, stale_after):
+    """Single-instance guard: a second watcher racing the first would
+    append duplicate answers. A fresh lock (heartbeat-refreshed by its
+    owner) blocks; a stale lock (crashed owner) is taken over; an
+    unwritable lock path (read-only stick) proceeds unlocked."""
+    try:
+        if os.path.exists(path) and time.time() - os.path.getmtime(path) < stale_after:
+            log("Another Pendrive AI watcher is already running; not starting a second one.")
+            return False
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        return True
+    except OSError:
+        log("watch: cannot write lock file; continuing without single-instance lock.")
+        return True
+
+
+def _release_watch_lock(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            if fh.read().strip() == str(os.getpid()):
+                os.remove(path)
+    except OSError:
+        pass
 
 
 def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
-              stop_event=None, max_ticks=None, log=None, stop_file=None):
+              stop_event=None, max_ticks=None, log=None, stop_file=None, lock_file=None):
     """Poll `roots` for saved files with an unanswered Q: and answer them.
 
     A changed file is only acted on once its signature has been stable
@@ -1090,11 +1163,14 @@ def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
     if log is None:
         def log(message):  # flush: the watcher console is the UI
             print(message, flush=True)
+    lock_owned = False
+    if lock_file:
+        lock_owned = _acquire_watch_lock(lock_file, log, max(15.0, interval * 5))
+        if not lock_owned:
+            return 1
     seen = {}
-    for path in iter_watch_files(roots):
-        sig = _file_signature(path)
-        if sig is not None:
-            seen[path] = sig
+    for path, sig in _iter_watch_file_sigs(roots):
+        seen[path] = sig
     log("Pendrive AI watcher running (zero-install mode). Watching:")
     for root in roots:
         log(f"  {root}")
@@ -1108,16 +1184,22 @@ def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
             except OSError:
                 pass
             log("Watcher stopped (stop file).")
+            if lock_owned:
+                _release_watch_lock(lock_file)
             return 0
+        if lock_owned:
+            try:
+                os.utime(lock_file, None)  # heartbeat for the single-instance lock
+            except OSError:
+                pass
         tick += 1
         if max_ticks is not None and tick > max_ticks:
             break
         current = set()
         changed = []
-        for path in iter_watch_files(roots):
+        for path, sig in _iter_watch_file_sigs(roots):
             current.add(path)
-            sig = _file_signature(path)
-            if sig is not None and seen.get(path) != sig:
+            if seen.get(path) != sig:
                 changed.append((path, sig))
         for path in list(seen):
             if path not in current:
@@ -1142,6 +1224,8 @@ def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
             stop_event.wait(interval)
         else:
             time.sleep(interval)
+    if lock_owned:
+        _release_watch_lock(lock_file)
     return 0
 
 
@@ -1234,21 +1318,17 @@ def main(argv=None):
             interval = 1.0
         interval = min(max(interval, 0.3), 10.0)
         watch_log = None
-        stop_file = None
+        base = os.path.dirname(os.path.abspath(__file__))
+        stop_file = os.path.join(base, ".watch-stop")  # honoured in every watch mode
         if args.quiet:
-            base = os.path.dirname(os.path.abspath(__file__))
             log_path = os.path.join(base, ".watch.log")
-            stop_file = os.path.join(base, ".watch-stop")
 
             def watch_log(message):
-                try:
-                    with open(log_path, "a", encoding="utf-8") as fh:
-                        fh.write(message + "\n")
-                except OSError:
-                    pass  # pendrive pulled etc.: quiet means never crash on logging
+                append_watch_log(log_path, message)
+        lock_file = os.path.join(base, ".watch.lock")
         try:
             return run_watch(cfg, stream_for, roots, interval=interval,
-                             log=watch_log, stop_file=stop_file)
+                             log=watch_log, stop_file=stop_file, lock_file=lock_file)
         except KeyboardInterrupt:
             print("\nWatcher stopped.")
             return 0
