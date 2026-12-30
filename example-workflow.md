@@ -9,12 +9,20 @@
 
 ---
 
-## Meet Bob 🧑‍🎓 — the whole thing as a story
+## Meet Bob 🧑‍🎓 — one day, the final version
 
-**9:47 AM, school computer lab.** Bob plugs his pendrive into the school PC
-and opens VSCode like always. His homework file is on the Desktop —
-`homework.py` — *not* on the pendrive. The pendrive only holds the program
-and his secret keys; the files stay on the computer.
+**The one-time setup (done once, weeks ago, 30 seconds).** On his school PC
+and his home laptop, Bob double-clicked `install-autostart.bat` — once each.
+That was it. A tiny helper now waits in each PC's Startup folder, and the
+watcher runs **quietly in the background: no window, no taskbar button, no
+popups** (it logs to `.watch.log` on the stick; `stop-watch.bat` stops it).
+
+**9:47 AM, school computer lab.** Bob sits down, logs in, plugs in his
+pendrive. *Nothing happens* — no window, no click, no setup. Within seconds
+the waiting helper has found the stick (any drive letter) and started the
+quiet watcher. Bob feels nothing. His homework file `homework.py` is on the
+Desktop — *not* on the pendrive. The pendrive only holds the program and his
+secret keys; his files stay on the computer.
 
 Bob needs a prime-number function. In `homework.py` he types one comment
 line and presses **Ctrl+S**:
@@ -23,7 +31,7 @@ line and presses **Ctrl+S**:
 # Q: write a function that checks if a number is prime
 ```
 
-Five seconds later, comments appear under his question:
+A few seconds later, comments appear under his question:
 
 ```python
 # A: def is_prime(n):
@@ -35,6 +43,8 @@ Five seconds later, comments appear under his question:
 
 Bob copies the function into his program, runs it — ✅ it works. The file
 was valid Python the whole time, because the answer arrived as comments.
+(He's in VSCode today; yesterday in this same spot he used Notepad. The
+watcher only looks at files on disk, so the editor truly doesn't matter.)
 
 **Later, English class.** Bob opens `diary.txt` on the Desktop, types
 `Q: summarize this paragraph in 2 lines`, saves. The summary appears as
@@ -42,14 +52,17 @@ was valid Python the whole time, because the answer arrived as comments.
 
 **Afternoon.** Bob has asked a lot today — his first OpenRouter account hit
 its free limit of 50 questions/day. Bob notices *nothing*: no error, no
-settings change. Behind the scenes account 2 answered, NVIDIA is account
-"backup #4". His day just continues.
+settings change, no window. Behind the scenes account 2 answered, account 3
+and NVIDIA wait behind it as backups. His day just continues.
 
-**Evening, at home.** Same pendrive, Bob's own laptop, PyCharm this time.
-Same files, same `# Q:` line, **Ctrl+S** — same answer in the file.
-He unplugs the pendrive and sleeps. 😴
+**Evening, at home.** Same pendrive, Bob's own laptop, PyCharm this time —
+its one-time setup was done long ago too. Same files, same `# Q:` line,
+**Ctrl+S** — same answer in the file, still no window anywhere. Bob
+double-clicks `stop-watch.bat` (the watcher stops itself politely — or he
+leaves it; it exits at logout anyway), unplugs the pendrive and sleeps. 😴
 
-One pendrive · any computer · any editor · questions inside the files.
+One pendrive · any computer · any editor · questions inside the files ·
+**plug in and forget it's there.**
 
 ---
 

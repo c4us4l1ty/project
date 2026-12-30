@@ -16,4 +16,5 @@ vscode-extension/LICENSE
 # Zero-install watcher runtime artifacts (quiet mode)
 .watch.log
 .watch-stop
+.watch.lock
 .free-models-cache.json

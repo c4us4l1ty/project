@@ -503,6 +503,13 @@ class TestFreeRouting(unittest.TestCase):
                 self.assertIn("A: [demo mode", fh.read())
 
 
+    def test_route_alias_duplicates_deduped(self):
+        cfg = {"route": "chatgpt:gpt-4o-mini,openai:gpt-4o-mini", "openai_key": "k"}
+        specs, _ = self.resolve(cfg)
+        self.assertEqual(len(specs), 1)
+        self.assertEqual(specs[0]["name"], "openai")
+
+
 class TestMultiAccount(unittest.TestCase):
     """Several API keys per provider (accounts): expansion + failover."""
 
@@ -767,6 +774,59 @@ class TestWatchMode(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertFalse(os.path.exists(stop_path))
             self.assertTrue(any("stopped" in m for m in logs))
+
+
+    def test_iter_skips_dotfiles_and_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("real.txt", ".hidden.txt", "~$lock.docx.txt", ".DS_Store"):
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                    fh.write("Q: hi\n")
+            found = [os.path.basename(p) for p in chat.iter_watch_files([tmp])]
+            self.assertEqual(found, ["real.txt"])
+
+    def test_relative_watch_roots_resolve_against_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, "school")
+            os.mkdir(sub)
+            cfg = {"watch": "school", "_config_path": os.path.join(tmp, "config.txt")}
+            self.assertEqual(chat.default_watch_roots(cfg), [sub])
+
+    def test_answer_pending_file_latin1_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "wb") as fh:
+                fh.write("Q: café fermé?\n".encode("cp1252"))
+            self.assertTrue(chat.answer_pending_file(path, self.demo_stream_for()))
+            with open(path, "rb") as fh:  # original cp1252 bytes stay untouched
+                self.assertIn("A: [demo mode", fh.read().decode("cp1252"))
+
+    def test_watch_lock_fresh_blocks_and_stale_takes_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".watch.lock")
+            with open(lock, "w", encoding="utf-8") as fh:
+                fh.write("12345")
+            logs = []
+            rc = chat.run_watch({}, self.demo_stream_for(), [tmp], interval=0.05,
+                                lock_file=lock, log=logs.append)
+            self.assertEqual(rc, 1)
+            self.assertTrue(any("already running" in m for m in logs))
+            old = time.time() - 3600
+            os.utime(lock, (old, old))
+            rc = chat.run_watch({}, self.demo_stream_for(), [tmp], interval=0.05,
+                                max_ticks=1, lock_file=lock, log=lambda m: None)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(lock))  # released on clean exit
+
+    def test_append_watch_log_rotates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, ".watch.log")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("x" * 50)
+            chat.append_watch_log(path, "fresh line", max_bytes=10)
+            with open(path + ".old", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "x" * 50)
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "fresh line\n")
 
 
 class TestCommentMarkers(unittest.TestCase):
