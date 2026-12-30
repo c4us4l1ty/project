@@ -984,6 +984,161 @@ def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
 
 
 # --------------------------------------------------------------------------
+# zero-install watcher (--watch): no editor extension required.
+# Polls folders (Desktop/Documents/Downloads by default, or watch= in
+# config / dirs on the command line) for files whose contents changed
+# and that contain an unanswered Q:. Works in every editor -- and in
+# Notepad -- because it only cares about the file on disk, not the app.
+# --------------------------------------------------------------------------
+
+WATCH_EXCLUDE_DIRS = {
+    ".git", ".hg", ".svn", "__pycache__", "node_modules", ".venv", "venv",
+    ".cache", ".npm", ".tox", ".pytest_cache", ".mypy_cache", "target",
+    "AppData", "$Recycle.Bin", "System Volume Information",
+}
+WATCH_MAX_BYTES = 2_000_000
+
+
+def stream_factory(specs, notes=()):
+    """(factory(spec) -> messages) -> chunk iterator, with routing."""
+    def stream_for(factory):
+        if len(specs) == 1:
+            return make_stream(specs[0], factory(specs[0]))
+        return routed_stream(specs, factory, notes)
+    return stream_for
+
+
+def answer_pending_file(path, stream_for):
+    """Answer the pending Q: in `path` if there is one. Returns True if
+    an answer was appended. UsageError/OSError propagate (answer_into_
+    file records the error inside the file first, like the CLI path)."""
+    with open(path, encoding="utf-8-sig") as fh:
+        content = fh.read()
+    nl = detect_newline(content)
+    turns = parse_turns(content)
+    pending = pending_turn(turns)
+    if pending is None:
+        return False
+    cp = pending.get("prefix", "")
+    head = separator(content, nl) + f"{cp}A: "
+    answer_into_file(path, head,
+                     lambda: stream_for(lambda s: build_messages(turns, s)), nl, cp)
+    return True
+
+
+def default_watch_roots(cfg, extra=()):
+    """Folders the watcher monitors: explicit command-line dirs first,
+    then watch= in config (comma-separated), else the usual user folders."""
+    roots = []
+
+    def add(candidate):
+        candidate = os.path.expandvars(os.path.expanduser(str(candidate).strip()))
+        if candidate and os.path.isdir(candidate) and candidate not in roots:
+            roots.append(candidate)
+
+    for candidate in extra or ():
+        add(candidate)
+    for candidate in (cfg.get("watch") or "").split(","):
+        add(candidate)
+    if not roots:
+        home = os.path.expanduser("~")
+        for name in ("Desktop", "Documents", "Downloads"):
+            add(os.path.join(home, name))
+    return roots
+
+
+def iter_watch_files(roots):
+    """Yield candidate text/code files under roots (junk dirs pruned)."""
+    allowed = set(EXT_COMMENT_PREFIX) | {".txt", ".md", ".markdown", ".text", ".log", ""}
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in WATCH_EXCLUDE_DIRS and not d.startswith(".")
+            ]
+            for name in filenames:
+                if os.path.splitext(name)[1].lower() not in allowed:
+                    continue
+                path = os.path.join(dirpath, name)
+                try:
+                    if os.path.getsize(path) > WATCH_MAX_BYTES:
+                        continue
+                except OSError:
+                    continue
+                yield path
+
+
+def _file_signature(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
+              stop_event=None, max_ticks=None, log=None):
+    """Poll `roots` for saved files with an unanswered Q: and answer them.
+
+    A changed file is only acted on once its signature has been stable
+    for `settle` seconds (editors save in bursts; never read half-written
+    files). Files present at startup are baselined, not answered -- only
+    changes after startup trigger answers, and our own answers never
+    retrigger (the appended A: leaves no pending Q:). Never dies because
+    of one bad/locked/binary file. Ctrl+C (or stop_event) stops cleanly.
+    Returns 0."""
+    if log is None:
+        def log(message):  # flush: the watcher console is the UI
+            print(message, flush=True)
+    seen = {}
+    for path in iter_watch_files(roots):
+        sig = _file_signature(path)
+        if sig is not None:
+            seen[path] = sig
+    log("Pendrive AI watcher running (zero-install mode). Watching:")
+    for root in roots:
+        log(f"  {root}")
+    log("Type 'Q: ...' (in code: '# Q: ...') in any file there and save. Ctrl+C to stop.")
+    settling = {}  # path -> (signature, first-seen monotonic time)
+    tick = 0
+    while stop_event is None or not stop_event.is_set():
+        tick += 1
+        if max_ticks is not None and tick > max_ticks:
+            break
+        current = set()
+        changed = []
+        for path in iter_watch_files(roots):
+            current.add(path)
+            sig = _file_signature(path)
+            if sig is not None and seen.get(path) != sig:
+                changed.append((path, sig))
+        for path in list(seen):
+            if path not in current:
+                del seen[path]
+                settling.pop(path, None)
+        now = time.monotonic()
+        for path, sig in changed:
+            first = settling.get(path)
+            if first is None or first[0] != sig:
+                settling[path] = (sig, now)
+                continue
+            if now - first[1] < settle:
+                continue
+            del settling[path]
+            seen[path] = sig
+            try:
+                if answer_pending_file(path, stream_for):
+                    log(f"Answered: {path}")
+            except Exception as e:  # one bad file must not kill the watcher
+                log(f"watch: skipped {path}: {str(e).splitlines()[0] if str(e) else e}")
+        if stop_event is not None:
+            stop_event.wait(interval)
+        else:
+            time.sleep(interval)
+    return 0
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -1002,6 +1157,10 @@ def main(argv=None):
     parser.add_argument("--demo", action="store_true", help="offline fake answer (no key/network)")
     parser.add_argument("--if-pending", action="store_true",
                         help="exit 0 silently when there is no unanswered Q: (for editor file watchers)")
+    parser.add_argument("--watch", nargs="*", metavar="DIR",
+                        help="zero-install mode: monitor folders (default: Desktop/Documents/Downloads "
+                             "or watch= in config) and answer any saved file with an unanswered Q:. "
+                             "No editor extension needed. Ctrl+C to stop.")
     parser.add_argument("--pipe", action="store_true",
                         help="editor mode: read one JSON request from stdin, stream JSON lines to stdout")
     parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
@@ -1038,15 +1197,31 @@ def main(argv=None):
     for note in route_notes:
         print(f"warning: {note}", file=sys.stderr)
 
-    def stream_for(factory):
-        if len(specs) == 1:
-            return make_stream(specs[0], factory(specs[0]))
-        return routed_stream(specs, factory, route_notes)
+    stream_for = stream_factory(specs, route_notes)
 
     def used_label():
         used = next((s for s in specs if s.get("used")), spec)
         suffix = f" (route of {len(specs)}, first success)" if len(specs) > 1 else ""
         return f"{spec_label(used)}{suffix}"
+
+    # --- mode 0: --watch (zero-install filesystem watcher) ----------------
+    if args.watch is not None:
+        watch_dirs = list(args.watch) + ([args.file] if args.file else [])
+        roots = default_watch_roots(cfg, watch_dirs)
+        if not roots:
+            print("error: --watch found no folders to watch. "
+                  "Pass folders or set watch= in config.txt.", file=sys.stderr)
+            return 1
+        try:
+            interval = float(cfg.get("watch_interval") or 1.0)
+        except ValueError:
+            interval = 1.0
+        interval = min(max(interval, 0.3), 10.0)
+        try:
+            return run_watch(cfg, stream_for, roots, interval=interval)
+        except KeyboardInterrupt:
+            print("\nWatcher stopped.")
+            return 0
 
     # --- mode 1: --text QUESTION [FILE] -----------------------------------
     if args.text is not None:
