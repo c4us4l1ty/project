@@ -354,6 +354,36 @@ async function main() {
     console.log("PASS  10 mid-stream backend death keeps partial + appends error");
   }
 
+  // 11) Multi-byte UTF-8 split across stdout chunks stays intact
+  {
+    const fakeSplit = path.join(tmpDemo, "fake_split.py");
+    fs.writeFileSync(
+      fakeSplit,
+      [
+        "import sys, json, time",
+        "sys.stdin.read()",
+        "line = json.dumps({'type': 'delta', 'text': 'नमस्ते 🌏 ok'}, ensure_ascii=False) + '\\n'",
+        "data = line.encode('utf-8')",
+        "cut = next(i for i, b in enumerate(data) if b >= 128) + 1",
+        "sys.stdout.buffer.write(data[:cut]); sys.stdout.buffer.flush()",
+        "time.sleep(0.05)",
+        "sys.stdout.buffer.write(data[cut:])",
+        "sys.stdout.write(json.dumps({'type': 'done'}) + '\\n'); sys.stdout.flush()",
+        "",
+      ].join("\n")
+    );
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeSplit;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    const { doc } = makeEditor("Q: namaste?\n", { languageId: "markdown", fileName: "k/chat.md" });
+    await cmds["pendriveAI.ask"]();
+    await waitFor(() => doc.getText().includes("नमस्ते 🌏 ok"), "split multibyte text preserved");
+    assert.ok(!doc.getText().includes("\uFFFD"), "no replacement chars: " + JSON.stringify(doc.getText()));
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  11 multi-byte UTF-8 split across chunks preserved");
+  }
+
   // The only error ever shown across all scenarios is scenario 10's.
   assert.strictEqual(errors.length, 1, "unexpected error messages: " + errors.join(" | "));
   assert.ok(errors[0].includes("stream interrupted"));

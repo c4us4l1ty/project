@@ -334,7 +334,7 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-91 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+95 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
@@ -342,7 +342,8 @@ routed-stream fallback semantics (pre-token retry, empty fall-through,
 mid-stream propagation, all-fail aggregation, multi-account key
 expansion and the account circuit breaker, zero-install watcher
 roots/filtering and its save→answer loop, watcher single-instance
-lock + log rotation, Latin-1 fallback),
+lock + log rotation, Latin-1 fallback, numeric-config hardening,
+stream content coercion, vsix fallback pruning),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
 mode, and both SSE streaming parsers against a mocked HTTP layer.
 

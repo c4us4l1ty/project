@@ -20,8 +20,8 @@ Follow top to bottom, once. Afterwards it's just: *plug in → type `Q:` → sav
 1. Download/unzip this project (or copy the folder your friend gave you).
 2. Copy **all files** into **one folder on the pendrive**, e.g. `E:\PendriveAI\`.
    Keep them together — expected contents include:
-   `chat.py`, `chat.ps1`, `watch.bat`, `watch-quiet.bat`, `watch.ps1`, `watch.sh`,
-   `stop-watch.bat`, `start.bat`, `start.sh`, `install.bat`, `install-autostart.bat`,
+   `chat.py`, `chat.ps1`, `watch.bat`, `watch-quiet.bat`, `watch.ps1`, `watch.sh`, `watch-quiet.sh`,
+   `stop-watch.bat`, `stop-watch.sh`, `start.bat`, `start.sh`, `install.bat`, `install-autostart.bat`, `install-autostart.sh`,
    `config.example.txt`, `chat.txt`, `vscode-extension\`, `pendrive-ai-chat.vsix`.
 3. **Remember that folder path** (e.g. `E:\PendriveAI\`) — the autostart helper
    looks for the same relative path on any drive letter, so don't rearrange

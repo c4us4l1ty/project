@@ -295,6 +295,66 @@ class TestBugHuntFixes(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+    def test_openai_stream_tolerates_null_choices_and_part_lists(self):
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "x"})
+        payload = b"\n".join([
+            b'data: {"choices": null}',
+            'data: {"choices":[{"delta":{"content":[{"type":"text","text":"hé"},'
+            '{"type":"text","text":"llo"}]}}]}'.encode("utf-8"),
+            b"data: [DONE]",
+        ])
+        with unittest.mock.patch.object(chat, "_request", return_value=io.BytesIO(payload)):
+            out = "".join(chat.stream_openai_compat(spec, [{"role": "user", "content": "hi"}]))
+        self.assertEqual(out, "héllo")
+
+    def test_numeric_config_hardening(self):
+        def resolved(**kw):
+            return chat.resolve_provider(dict({"provider": "demo"}, **kw))
+        self.assertEqual(resolved(temperature="nan")["temperature"], 0.7)
+        self.assertEqual(resolved(temperature="inf")["temperature"], 0.7)
+        self.assertEqual(resolved(temperature="-5")["temperature"], 0.0)
+        self.assertEqual(resolved(temperature="99")["temperature"], 2.0)
+        self.assertEqual(resolved(timeout="0")["timeout"], 300)
+        self.assertEqual(resolved(timeout="-3")["timeout"], 300)
+        self.assertEqual(resolved(max_turns="-1")["max_turns"], 20)
+        self.assertEqual(resolved(max_turns="0")["max_turns"], 0)
+        self.assertIsNone(resolved(max_tokens="-5")["max_tokens"])
+
+    def test_free_cache_rejects_non_list_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cache.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"ts": 1, "ids": {"a": 1}}))
+            self.assertIsNone(chat._read_free_cache(path))
+
+    def test_vsix_fallback_prunes_node_modules(self):
+        import importlib.util
+        import zipfile
+        root = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location(
+            "build_vsix", os.path.join(root, "build-vsix.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = os.path.join(tmp, "ext")
+            for rel in ("extension.js", "test-extension.js", "node_modules/junk.js"):
+                path = os.path.join(ext, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+            out = os.path.join(tmp, "out.vsix")
+            old_dir, old_out = mod.EXT_DIR, mod.OUT
+            mod.EXT_DIR, mod.OUT = ext, out
+            try:
+                mod.build_with_zipfile("0.0.0")
+            finally:
+                mod.EXT_DIR, mod.OUT = old_dir, old_out
+            names = zipfile.ZipFile(out).namelist()
+        self.assertIn("extension/extension.js", names)
+        self.assertFalse(any("node_modules" in n for n in names), names)
+        self.assertFalse(any("test-extension" in n for n in names), names)
+
+
 class TestFreeRouting(unittest.TestCase):
     """route=/provider=free fallback chains + OpenRouter free discovery."""
 
