@@ -173,6 +173,51 @@ Free/no-credit-card start: **NVIDIA NIM** or an OpenRouter `:free` model.
 Env vars also work: `OPENROUTER_API_KEY` / `OPENAI_API_KEY` /
 `ANTHROPIC_API_KEY` / `NVIDIA_API_KEY`, plus `AI_PROVIDER`, `AI_MODEL`.
 
+## Free-model routing (OpenRouter + NVIDIA fallback chain)
+
+Free models rotate and disappear without warning, so "always free" is
+implemented as an ordered **fallback chain**, never a single model ID:
+
+```ini
+provider=free
+openrouter_key=sk-or-...
+nvidia_key=nvapi-...
+auto_free=true        # optional, python only
+```
+
+`provider=free` uses a built-in chain: OpenRouter's `openrouter/free`
+router first (OpenRouter itself picks a working free model), then
+specific `:free` models, then NVIDIA models (separate infra/quota).
+Or roll your own with `route=openrouter:openrouter/free, nvidia:meta/llama-3.3-70b-instruct, demo`.
+Per-provider keys: `<provider>_key=` in config or the usual env vars;
+entries without a usable key are skipped with a warning, unknown
+providers and duplicates are handled the same way. A single shared
+`api_key=` is only honoured for single-entry routes, so a key is
+never sent to the wrong provider.
+
+**Fallback policy (worst-case first):**
+- Failure *before* any output — model removed (404), rate-limited
+  (429), bad key (401/403), timeout, connection dead, **empty
+  response** — silently tries the next entry. Downstream provably
+  never sees the failed attempt (whitespace-only output is held back).
+- Failure *after* real content streamed (network dies mid-answer) —
+  no retry (that would corrupt the partial answer); you get the
+  partial text plus a `(error: …)` note.
+- Every entry down → one aggregated error listing each attempt.
+- Per-attempt timeout is 60s in route mode (`timeout=` in config
+  overrides), so a hanging endpoint can't stall the chain for long.
+
+**Worth knowing:** OpenRouter free limits are 20/min and **50/day**
+(1,000/day after buying ≥$10 credits once) — and *failed attempts
+count* toward the daily cap, which is why the server-side router goes
+first. `auto_free=true` discovers today's `:free` chat models from
+OpenRouter's public `/models` API (cached 24h in
+`.free-models-cache.json` beside `config.txt`; stale cache is served
+during outages, static chain if discovery fails entirely). The
+PowerShell fallback implements `route=`/`provider=free` with the same
+static chain but no auto-discovery. Append `,demo` to any route for
+an offline last resort instead of an error.
+
 ## Settings (VSCode, Mode A)
 
 - `pendriveAI.askOnSave` — auto-answer on save (default `true`)
@@ -224,9 +269,12 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-44 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+64 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
+free-route parsing/resolution, OpenRouter free-model discovery + caching,
+routed-stream fallback semantics (pre-token retry, empty fall-through,
+mid-stream propagation, all-fail aggregation),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
 mode, and both SSE streaming parsers against a mocked HTTP layer.
 

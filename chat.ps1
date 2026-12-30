@@ -95,33 +95,129 @@ $defaults = @{
     ollama     = @{ Base = 'http://localhost:11434/v1';           Model = 'llama3.2';                    Env = $null }
     demo       = @{ Base = '';                                    Model = 'demo';                        Env = $null }
 }
-if (-not $defaults.ContainsKey($provider)) { throw "Unknown provider '$provider'. Use: openrouter, openai, anthropic, nvidia, ollama, demo." }
-$spec = $defaults[$provider]
+$knownProviders = @($defaults.Keys) + @('free')
+if (-not $cfg['route'] -and $provider -notin $knownProviders) { throw "Unknown provider '$provider'. Use: openrouter, openai, anthropic, nvidia, ollama, demo, free (or set route=...)." }
+$spec = if ($defaults.ContainsKey($provider)) { $defaults[$provider] } else { $defaults['openrouter'] }
 $baseUrl = if ($cfg['base_url']) { $cfg['base_url'].TrimEnd('/') } else { $spec.Base }
 $model = if ($cfg['model']) { $cfg['model'] } else { $spec.Model }
 $apiKey = $cfg['api_key']
 if (-not $apiKey -and $spec.Env) { $apiKey = [Environment]::GetEnvironmentVariable($spec.Env) }
 $systemPrompt = if ($cfg['system_prompt']) { $cfg['system_prompt'] } else { 'You are a helpful assistant chatting inside a plain-text file. Answer concisely and clearly.' }
 
-function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
+# Built-in free fallback chain (keep in sync with chat.py FREE_ROUTE).
+# OpenRouter's openrouter/free router picks a working free model server-side;
+# PS fallback does not do auto_free discovery (python-only), route= works fully.
+$FreeRoute = @(
+    @{ P = 'openrouter'; M = 'openrouter/free' },
+    @{ P = 'openrouter'; M = 'z-ai/glm-5.3:free' },
+    @{ P = 'openrouter'; M = 'nvidia/nemotron-3.5-lightning:free' },
+    @{ P = 'openrouter'; M = 'google/gemma-4-31b-it:free' },
+    @{ P = 'openrouter'; M = 'prime-intellect/intellect-4:free' },
+    @{ P = 'nvidia'; M = 'nvidia/nemotron-3.5-lightning-30b-a3b' },
+    @{ P = 'nvidia'; M = 'meta/llama-3.3-70b-instruct' },
+    @{ P = 'nvidia'; M = 'deepseek-ai/deepseek-v4.1-flash' },
+    @{ P = 'nvidia'; M = 'openai/gpt-oss-120b' }
+)
+$script:RouteSpecs = $null
+$script:RouteNotes = @()
+
+function Resolve-RouteSpecs {
+    if ($null -ne $script:RouteSpecs) { return $script:RouteSpecs }
+    $timeoutCfg = 300
+    if ($cfg['timeout']) { $t = 0; if ([int]::TryParse([string]$cfg['timeout'], [ref]$t)) { $timeoutCfg = $t } }
+    $entries = @()
+    if ($cfg['route']) {
+        foreach ($raw in ([string]$cfg['route'] -split ',')) {
+            $r = $raw.Trim(); if (-not $r) { continue }
+            $idx = $r.IndexOf(':')
+            if ($idx -gt 0) { $entries += @{ P = $r.Substring(0, $idx).Trim().ToLower(); M = $r.Substring($idx + 1).Trim() } }
+            else { $entries += @{ P = $r.ToLower(); M = $null } }
+        }
+    } elseif ($provider -eq 'free') {
+        $entries = $FreeRoute
+    }
+    if ($entries.Count -eq 0) {
+        $script:RouteSpecs = @(@{ Provider = $provider; Model = $model; Base = $baseUrl; ApiKey = $apiKey; Timeout = $timeoutCfg; EnvName = $spec.Env })
+        return $script:RouteSpecs
+    }
+    $expanded = @()
+    foreach ($e in $entries) {
+        if ($e.P -eq 'free' -and -not $e.M) { $expanded += $FreeRoute } else { $expanded += $e }
+    }
+    $seen = @{}; $uniq = @()
+    foreach ($e in $expanded) {
+        $k = $e.P + '|' + $e.M
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $uniq += $e }
+    }
+    $resolved = @()
+    foreach ($e in $uniq) {
+        $p = $e.P
+        switch ($p) { 'chatgpt' { $p = 'openai' } 'claude' { $p = 'anthropic' } 'nim' { $p = 'nvidia' } }
+        if (-not $defaults.ContainsKey($p)) { $script:RouteNotes += "route: unknown provider '$($e.P)' skipped"; continue }
+        $d = $defaults[$p]
+        $key = ''
+        if ($cfg["${p}_key"]) { $key = [string]$cfg["${p}_key"] }
+        elseif ($uniq.Count -eq 1 -and $cfg['api_key']) { $key = [string]$cfg['api_key'] }
+        if (-not $key -and $d.Env) { $key = [Environment]::GetEnvironmentVariable($d.Env) }
+        $mdl = if ($e.M) { $e.M } elseif ($uniq.Count -eq 1 -and $cfg['model']) { [string]$cfg['model'] } else { $d.Model }
+        if ($p -notin @('demo', 'ollama') -and -not $key) {
+            $script:RouteNotes += "route: ${p}:$mdl skipped (no API key; set ${p}_key=... in config.txt or $($d.Env))"
+            continue
+        }
+        $to = if ($uniq.Count -gt 1 -and -not $cfg['timeout']) { 60 } else { $timeoutCfg }
+        $resolved += @{ Provider = $p; Model = $mdl; Base = $d.Base; ApiKey = $key; Timeout = $to; EnvName = $d.Env }
+    }
+    if ($resolved.Count -eq 0) {
+        throw ("route: no usable provider/model entries.`n" + (($script:RouteNotes | ForEach-Object { "  - $_" }) -join "`n"))
+    }
+    $script:RouteSpecs = $resolved
+    return $script:RouteSpecs
+}
+
+function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOverride) {
     $effectiveSystem = if ($SysOverride) { $SysOverride } else { $systemPrompt }
+    $provider = $Spec.Provider; $model = $Spec.Model; $baseUrl = $Spec.Base; $apiKey = $Spec.ApiKey
     if ($provider -eq 'demo') {
         $last = $Messages[-1].content
         return "[demo mode - no API was called]`nYou asked: $last`n`nThis is a pretend answer so you can test the whole loop offline. To get real answers, copy config.example.txt to config.txt in this folder, paste your API key there, set provider=, save, and run again."
     }
-    if (-not $apiKey) { throw "No API key found for $provider. Put api_key=... in config.txt beside chat.ps1 (copy config.example.txt) or set $($spec.Env)." }
+    if (-not $apiKey) { throw "No API key found for $provider ($model). Set $($Spec.EnvName) or ${provider}_key=... in config.txt (see config.example.txt)." }
     if ($provider -eq 'anthropic') {
         $msgs = foreach ($m in $Messages) { @{ role = $m.role; content = $m.content } }
         $body = @{ model = $model; max_tokens = 1024; system = $effectiveSystem; messages = @($msgs) } | ConvertTo-Json -Depth 10
-        $resp = Invoke-RestMethod -Method Post -Uri $baseUrl -TimeoutSec 300 `
+        $resp = Invoke-RestMethod -Method Post -Uri $baseUrl -TimeoutSec $Spec.Timeout `
             -Headers @{ 'x-api-key' = $apiKey; 'anthropic-version' = '2023-06-01' } -ContentType 'application/json' -Body $body
         return (($resp.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join '')
     }
     $all = @(@{ role = 'system'; content = $effectiveSystem }) + @($Messages)
     $body = @{ model = $model; messages = $all } | ConvertTo-Json -Depth 10
-    $resp = Invoke-RestMethod -Method Post -Uri "$baseUrl/chat/completions" -TimeoutSec 300 `
+    $resp = Invoke-RestMethod -Method Post -Uri "$baseUrl/chat/completions" -TimeoutSec $Spec.Timeout `
         -Headers @{ Authorization = "Bearer $apiKey" } -ContentType 'application/json' -Body $body
     return $resp.choices[0].message.content
+}
+
+# Routed entry point (same name/signature as before): tries each spec in
+# the route in order; empty/failed responses fall through to the next.
+# Single-spec configs behave exactly as before. Non-streaming, so a
+# failed attempt never leaves partial output behind.
+function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
+    $specs = @(Resolve-RouteSpecs)
+    if (-not $Pipe) {
+        foreach ($n in $script:RouteNotes) { Write-Warning $n }
+        $script:RouteNotes = @()
+    }
+    if ($specs.Count -eq 1) { return Invoke-Endpoint $specs[0] $Messages $SysOverride }
+    $failures = @($script:RouteNotes | ForEach-Object { "skipped: $_" })
+    foreach ($s in $specs) {
+        try {
+            $ans = Invoke-Endpoint $s $Messages $SysOverride
+            if ($ans -and ([string]$ans).Trim()) { return $ans }
+            $failures += "$($s.Provider) ($($s.Model)): empty response"
+        } catch {
+            $failures += "$($s.Provider) ($($s.Model)): $($_.Exception.Message)"
+        }
+    }
+    throw "All route entries failed:`n" + (($failures | ForEach-Object { "  - $_" }) -join "`n")
 }
 
 # --- pipe mode (VSCode extension): JSON in on stdin, JSONL out ---------

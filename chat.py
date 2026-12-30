@@ -29,7 +29,9 @@ Configuration (first match wins):
     like OPENROUTER_API_KEY). See config.example.txt.
 
 Providers: openrouter | openai (ChatGPT) | anthropic (Claude) |
-           nvidia (NIM) | ollama (local) | demo (offline fake)
+           nvidia (NIM) | ollama (local) | demo (offline fake) |
+           free (built-in OpenRouter+NVIDIA free fallback chain) |
+           or route=provider:model,provider:model,... in config
 """
 
 import argparse
@@ -37,6 +39,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -214,6 +217,10 @@ def resolve_provider(cfg, cli_provider=None, cli_model=None):
         spec["max_turns"] = int(cfg.get("max_turns", "20"))
     except ValueError:
         spec["max_turns"] = 20
+    try:
+        spec["timeout"] = int(cfg.get("timeout") or 300)
+    except ValueError:
+        spec["timeout"] = 300
 
     if name not in ("demo", "ollama") and not api_key:
         where = cfg.get("_config_path") or "your config.txt"
@@ -224,6 +231,233 @@ def resolve_provider(cfg, cli_provider=None, cli_model=None):
             f"  or set the {spec.get('env_key') or 'AI_API_KEY'} environment variable."
         )
     return spec
+
+
+# --------------------------------------------------------------------------
+# free-model routing: ordered fallback chain (route= / provider=free)
+# --------------------------------------------------------------------------
+
+# Built-in free fallback chain. OpenRouter's `openrouter/free` router lets
+# OpenRouter itself pick a working free model server-side; the specific
+# :free entries and the NVIDIA entries (separate infra + quota pool) are
+# client-side fallbacks for when a free model is removed, rate-limited,
+# or down. NOTE: OpenRouter counts failed attempts toward its daily free
+# cap (50/day without credits), so the router-first order matters.
+FREE_ROUTE = [
+    ("openrouter", "openrouter/free"),
+    ("openrouter", "z-ai/glm-5.3:free"),
+    ("openrouter", "nvidia/nemotron-3.5-lightning:free"),
+    ("openrouter", "google/gemma-4-31b-it:free"),
+    ("openrouter", "prime-intellect/intellect-4:free"),
+    ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"),
+    ("nvidia", "meta/llama-3.3-70b-instruct"),
+    ("nvidia", "deepseek-ai/deepseek-v4.1-flash"),
+    ("nvidia", "openai/gpt-oss-120b"),
+]
+
+FREE_CACHE_TTL = 24 * 3600  # seconds
+
+
+def _cfg_bool(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def parse_route_value(text):
+    """'openrouter:openrouter/free, nvidia:meta/llama-3.3-70b-instruct'
+    -> [('openrouter', 'openrouter/free'), ('nvidia', 'meta/llama-3.3-70b-instruct')].
+    Split on the FIRST colon only (models contain ':' like ':free').
+    A bare provider name means 'that provider, its default model'."""
+    entries = []
+    for raw in text.split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        if ":" in raw:
+            provider, model = raw.split(":", 1)
+            entries.append((provider.strip().lower(), model.strip() or None))
+        else:
+            entries.append((raw.lower(), None))
+    return entries
+
+
+def parse_openrouter_free_models(payload):
+    """Filter an OpenRouter /models payload down to free chat model IDs."""
+    ids = []
+    if not isinstance(payload, dict):
+        return ids
+    banned = ("embed", "rerank", "whisper", "tts", "speech", "transcri", "audio", "image", "video")
+    for model in payload.get("data") or []:
+        mid = str(model.get("id") or "")
+        if not mid.endswith(":free"):
+            continue
+        if any(bad in mid.lower() for bad in banned):
+            continue
+        if (model.get("context_length") or 0) < 16000:
+            continue
+        ids.append(mid)
+    return ids
+
+
+def _fetch_json(url, timeout=8):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _free_cache_path(cfg):
+    base = cfg.get("_config_path")
+    directory = (
+        os.path.dirname(os.path.abspath(base)) if base
+        else os.path.dirname(os.path.abspath(__file__))
+    )
+    return os.path.join(directory, ".free-models-cache.json")
+
+
+def _read_free_cache(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ts = float(data["ts"])
+        ids = [str(x) for x in data["ids"]]
+        return (ts, ids) if ids else None
+    except Exception:
+        return None
+
+
+def _write_free_cache(path, ts, ids):
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": ts, "ids": ids}, fh)
+    except Exception:
+        pass  # read-only pendrive etc.: discovery just won't cache
+
+
+def discover_openrouter_free(cfg):
+    """Today's OpenRouter :free chat models (cached 24h beside the config).
+    Returns [] on any failure -- callers fall back to the static chain."""
+    cache_path = _free_cache_path(cfg)
+    now = time.time()
+    cached = _read_free_cache(cache_path)
+    if cached and now - cached[0] < FREE_CACHE_TTL:
+        return cached[1]
+    try:
+        payload = _fetch_json("https://openrouter.ai/api/v1/models", timeout=8)
+        ids = parse_openrouter_free_models(payload)
+    except Exception:
+        return cached[1] if cached else []
+    if ids:
+        _write_free_cache(cache_path, now, ids)
+    return ids
+
+
+def resolve_route(cfg, cli_provider=None, cli_model=None):
+    """Resolve the ordered list of provider specs to try.
+
+    Returns (specs, notes): specs is non-empty; notes describes skipped
+    entries (unknown provider, missing key). Without route/free config
+    this is exactly the legacy single-provider behaviour."""
+    notes = []
+    raw_route = (cfg.get("route") or "").strip()
+    eff = (cli_provider or cfg.get("provider") or "").strip().lower()
+    eff = PROVIDER_ALIASES.get(eff, eff)
+    entries = None
+    if raw_route:
+        entries = parse_route_value(raw_route)
+    elif eff == "free":
+        entries = list(FREE_ROUTE)
+        if _cfg_bool(cfg.get("auto_free")):
+            discovered = discover_openrouter_free(cfg)
+            if discovered:
+                entries = [("openrouter", m) for m in discovered] + entries
+    if not entries:
+        return [resolve_provider(cfg, cli_provider, cli_model)], notes
+
+    # Expand bare "free" entries inside an explicit route.
+    expanded = []
+    for prov, model in entries:
+        if PROVIDER_ALIASES.get(prov, prov) == "free" and model is None:
+            expanded.extend(FREE_ROUTE)
+        else:
+            expanded.append((prov, model))
+    seen, uniq = set(), []
+    for prov, model in expanded:
+        if (prov, model) not in seen:
+            seen.add((prov, model))
+            uniq.append((prov, model))
+
+    specs = []
+    for prov, model in uniq:
+        name = PROVIDER_ALIASES.get(prov, prov)
+        if name not in PROVIDERS:
+            notes.append(f"route: unknown provider {prov!r} skipped")
+            continue
+        sub = dict(cfg)
+        specific = (cfg.get(f"{name}_key") or "").strip()
+        # Multi-entry routes need per-provider keys (<provider>_key= or the
+        # provider's env var). A single shared api_key is only honoured for
+        # single-entry routes, so a key is never sent to the wrong provider.
+        if len(uniq) > 1:
+            sub["api_key"] = specific
+        elif specific:
+            sub["api_key"] = specific
+        try:
+            spec = resolve_provider(sub, name, model)
+        except UsageError as e:
+            notes.append(
+                f"route: {name}:{model or 'default model'} skipped ({str(e).splitlines()[0]})"
+            )
+            continue
+        if len(uniq) > 1 and not cfg.get("timeout"):
+            spec["timeout"] = 60  # fail fast per entry; the chain is the safety net
+        specs.append(spec)
+    if not specs:
+        raise UsageError(
+            "route: no usable provider/model entries.\n"
+            + "\n".join(f"  - {n}" for n in notes)
+        )
+    return specs, notes
+
+
+def routed_stream(specs, messages_factory, notes=()):
+    """Yield text from the first spec that produces a real answer.
+
+    Fallback policy (worst-case oriented):
+    - Failure BEFORE any non-whitespace output (404 model gone, 429 rate
+      limit, 401/403 key problems, timeout, connection refused, empty
+      response) -> silently try the next entry. Downstream provably
+      never sees the failed attempt (whitespace-only output is held
+      back until real content arrives).
+    - Failure AFTER real content streamed -> raised as-is; retrying
+      would corrupt the partial answer already shown/written.
+    - Every entry failing -> one UsageError summarising each attempt.
+    The winning spec gets spec["used"] = True.
+    """
+    failures = [f"skipped: {n}" for n in notes]
+    for spec in specs:
+        produced = False
+        held = []
+        try:
+            for chunk in make_stream(spec, messages_factory(spec)):
+                if not produced:
+                    held.append(chunk)
+                    if "".join(held).strip():
+                        produced = True
+                        yield from held
+                        held = []
+                    continue
+                yield chunk
+        except UsageError as e:
+            if produced:
+                raise
+            failures.append(f"{spec['label']} ({spec['model']}): {e}")
+            continue
+        if produced:
+            spec["used"] = True
+            return
+        failures.append(f"{spec['label']} ({spec['model']}): empty response")
+    raise UsageError(
+        "All route entries failed:\n" + "\n".join(f"  - {f}" for f in failures)
+    )
 
 
 # --------------------------------------------------------------------------
@@ -344,7 +578,7 @@ def _request(spec, url, payload, extra_headers):
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        return urllib.request.urlopen(req, timeout=300)
+        return urllib.request.urlopen(req, timeout=spec.get("timeout", 300))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:500].strip()
         raise UsageError(f"{spec['label']} returned HTTP {e.code}: {detail}") from e
@@ -515,23 +749,31 @@ def _pipe_emit(out, obj):
 def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
     """Serve one JSON request; stream JSON lines to `out`. Returns exit code."""
     try:
-        spec = resolve_provider(
+        specs, notes = resolve_route(
             cfg,
             request.get("provider") or cli_provider,
             request.get("model") or cli_model,
         )
+
+        def stream_for(factory):
+            if len(specs) == 1:
+                return make_stream(specs[0], factory(specs[0]))
+            return routed_stream(specs, factory, notes)
+
         mode = request.get("mode") or "pending"
         if mode == "complete":
-            spec = dict(spec, system_prompt=COMPLETE_SYSTEM_PROMPT)
-            messages = build_complete_messages(spec, request)
-            stream = strip_code_fences(make_stream(spec, messages))
+            def complete_factory(spec):
+                return build_complete_messages(
+                    dict(spec, system_prompt=COMPLETE_SYSTEM_PROMPT), request
+                )
+            stream = strip_code_fences(stream_for(complete_factory))
         elif mode == "text":
             question = (request.get("text") or "").strip()
             if not question:
                 raise UsageError("text/question is empty")
             turns = parse_turns(request.get("content") or "")
-            messages = build_messages(turns, spec, extra_user_text=question)
-            stream = neutralize_stream(make_stream(spec, messages))
+            stream = neutralize_stream(stream_for(
+                lambda s: build_messages(turns, s, extra_user_text=question)))
         elif mode == "pending":
             turns = parse_turns(request.get("content") or "")
             if pending_question(turns) is None:
@@ -539,8 +781,8 @@ def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
                     "No unanswered Q: found in this file. "
                     "Add a line like 'Q: your question' first (in code files: '# Q: ...')."
                 )
-            messages = build_messages(turns, spec)
-            stream = neutralize_stream(make_stream(spec, messages))
+            stream = neutralize_stream(stream_for(
+                lambda s: build_messages(turns, s)))
         else:
             raise UsageError(f"Unknown pipe mode {mode!r}")
         for chunk in stream:
@@ -695,10 +937,23 @@ def main(argv=None):
         return run_pipe_mode(request, cfg, args.provider, args.model, sys.stdout)
 
     try:
-        spec = resolve_provider(cfg, args.provider, args.model)
+        specs, route_notes = resolve_route(cfg, args.provider, args.model)
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    spec = specs[0]  # for labels; routed_stream marks the actual winner via spec["used"]
+    for note in route_notes:
+        print(f"warning: {note}", file=sys.stderr)
+
+    def stream_for(factory):
+        if len(specs) == 1:
+            return make_stream(specs[0], factory(specs[0]))
+        return routed_stream(specs, factory, route_notes)
+
+    def used_label():
+        used = next((s for s in specs if s.get("used")), spec)
+        suffix = f" (route of {len(specs)}, first success)" if len(specs) > 1 else ""
+        return f"{used['label']} ({used['model']}){suffix}"
 
     # --- mode 1: --text QUESTION [FILE] -----------------------------------
     if args.text is not None:
@@ -717,25 +972,25 @@ def main(argv=None):
             nl = detect_newline(content)
             turns = parse_turns(content)
             qtext = neutralize_marker_lines(args.text.strip())
-            messages = build_messages(turns, spec, extra_user_text=qtext)
             cp = comment_prefix_for(args.file, turns)
             head = (
                 separator(content, nl)
                 + f"{cp}Q: {qtext}{nl}{nl}{cp}A: "
             )
             try:
-                answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
+                answer_into_file(args.file, head,
+                                 lambda: stream_for(lambda s: build_messages(turns, s, extra_user_text=qtext)),
+                                 nl, cp)
             except UsageError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 1
             except OSError as e:
                 print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
                 return 1
-            print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+            print(f"Answered in {args.file} via {used_label()}")
             return 0
-        messages = build_messages([], spec, extra_user_text=args.text.strip())
         try:
-            for chunk in make_stream(spec, messages):
+            for chunk in stream_for(lambda s: build_messages([], s, extra_user_text=args.text.strip())):
                 sys.stdout.write(chunk)
                 sys.stdout.flush()
         except UsageError as e:
@@ -776,18 +1031,18 @@ def main(argv=None):
                 file=sys.stderr,
             )
         return 1
-    messages = build_messages(turns, spec)
     cp = pending.get("prefix", "")
     head = separator(content, nl) + f"{cp}A: "
     try:
-        answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
+        answer_into_file(args.file, head,
+                         lambda: stream_for(lambda s: build_messages(turns, s)), nl, cp)
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     except OSError as e:
         print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
         return 1
-    print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+    print(f"Answered in {args.file} via {used_label()}")
     return 0
 
 
