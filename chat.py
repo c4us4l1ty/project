@@ -20,6 +20,7 @@ Usage:
                                              # append a new Q/A pair
     python3 chat.py --text "why is sky blue?"# print answer to stdout
     python3 chat.py --demo chat.txt          # offline fake answer
+    python3 chat.py --pipe                   # editor extension mode (JSON stdin/stdout)
 
 Configuration (first match wins):
     --config PATH | $AI_CONFIG | config.txt next to this script |
@@ -99,8 +100,19 @@ PROVIDER_ALIASES = {
 
 USER_MARKERS = {"q", "question", "you", "user"}
 ASSISTANT_MARKERS = {"a", "answer", "assistant"}
+# A marker may be bare ("Q: ...", as in chat.md / notes.txt) or tucked
+# behind a comment token ("# Q: ..." in Python, "// Q: ..." in JS), so
+# the same protocol works inside code files without breaking syntax.
 MARKER_RE = re.compile(
-    r"^\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$", re.IGNORECASE
+    r"^\s*(?:#|//|--|<!--)?\s*(Q|Question|You|User|A|Assistant|Answer)\s*:\s?(.*)$",
+    re.IGNORECASE,
+)
+
+COMPLETE_SYSTEM_PROMPT = (
+    "You are a code completion engine inside a text editor. The user "
+    "gives you a file and an instruction. Output ONLY the completed "
+    "code: no explanations, no markdown fences, no commentary. Match "
+    "the style and indentation of the surrounding code."
 )
 
 
@@ -389,6 +401,117 @@ def make_stream(spec, messages):
 
 
 # --------------------------------------------------------------------------
+# --pipe mode: machine protocol used by the VSCode extension
+# (stdin: one JSON request; stdout: JSON lines -- delta/done/error)
+# --------------------------------------------------------------------------
+
+def build_complete_messages(spec, request):
+    """Code-completion request -> messages (instruction + context)."""
+    instruction = (request.get("instruction") or "Complete the code.").strip()
+    before = (request.get("codeBefore") or "")[-8000:]
+    selection = request.get("selection") or ""
+    after = (request.get("codeAfter") or "")[:4000]
+    filename = request.get("fileName") or ""
+    parts = []
+    if filename:
+        parts.append(f"File: {filename}")
+    parts.append(f"Instruction: {instruction}")
+    if before:
+        parts.append("--- code before the cursor/selection ---\n" + before)
+    if selection:
+        parts.append("--- code to complete or rewrite ---\n" + selection)
+    else:
+        parts.append("--- code to continue from the cursor ---\n"
+                     "(output code that continues immediately from here)")
+    if after:
+        parts.append("--- code after (context only; do not repeat it) ---\n" + after)
+    parts.append("Output only the code, nothing else.")
+    return [{"role": "user", "content": "\n\n".join(parts)}]
+
+
+def strip_code_fences(chunks):
+    """Drop a leading ```lang fence line and trailing ``` from a stream.
+
+    Holds back the last 3 characters so a closing fence split across
+    chunks is still recognised. Yields the (possibly unchanged) code.
+    """
+    iterator = iter(chunks)
+    buffer = ""
+    exhausted = False
+    while "\n" not in buffer:
+        try:
+            buffer += next(iterator)
+        except StopIteration:
+            exhausted = True
+            break
+    if not exhausted:
+        first_line, _, rest = buffer.partition("\n")
+        if first_line.strip().startswith("```"):
+            buffer = rest
+    tail = buffer
+    for chunk in iterator:
+        tail += chunk
+        if len(tail) > 3:
+            yield tail[:-3]
+            tail = tail[-3:]
+    stripped = tail.rstrip()
+    if stripped.endswith("```"):
+        yield stripped[:-3]
+    elif tail:
+        yield tail
+
+
+def _pipe_emit(out, obj):
+    out.write(json.dumps(obj) + "\n")
+    out.flush()
+
+
+def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
+    """Serve one JSON request; stream JSON lines to `out`. Returns exit code."""
+    try:
+        spec = resolve_provider(
+            cfg,
+            request.get("provider") or cli_provider,
+            request.get("model") or cli_model,
+        )
+        mode = request.get("mode") or "pending"
+        if mode == "complete":
+            spec = dict(spec, system_prompt=COMPLETE_SYSTEM_PROMPT)
+            messages = build_complete_messages(spec, request)
+            stream = strip_code_fences(make_stream(spec, messages))
+        elif mode == "text":
+            question = (request.get("text") or "").strip()
+            if not question:
+                raise UsageError("text/question is empty")
+            turns = parse_turns(request.get("content") or "")
+            messages = build_messages(turns, spec, extra_user_text=question)
+            stream = make_stream(spec, messages)
+        elif mode == "pending":
+            turns = parse_turns(request.get("content") or "")
+            if pending_question(turns) is None:
+                raise UsageError(
+                    "No unanswered Q: found in this file. "
+                    "Add a line like 'Q: your question' first (in code files: '# Q: ...')."
+                )
+            messages = build_messages(turns, spec)
+            stream = make_stream(spec, messages)
+        else:
+            raise UsageError(f"Unknown pipe mode {mode!r}")
+        for chunk in stream:
+            _pipe_emit(out, {"type": "delta", "text": chunk})
+        _pipe_emit(out, {"type": "done"})
+        return 0
+    except UsageError as e:
+        _pipe_emit(out, {"type": "error", "message": str(e)})
+        return 1
+    except BrokenPipeError:
+        return 1  # consumer (editor) went away; nothing useful left to say
+    except Exception as e:  # the extension host should never see a crash
+        _pipe_emit(out, {"type": "error", "message": f"{type(e).__name__}: {e}"})
+        return 1
+
+
+# --------------------------------------------------------------------------
 # writing answers back into the file
 # --------------------------------------------------------------------------
 
@@ -446,6 +569,8 @@ def main(argv=None):
     parser.add_argument("--provider", help="override provider from config/env")
     parser.add_argument("--model", help="override model from config/env")
     parser.add_argument("--demo", action="store_true", help="offline fake answer (no key/network)")
+    parser.add_argument("--pipe", action="store_true",
+                        help="editor mode: read one JSON request from stdin, stream JSON lines to stdout")
     parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
     args = parser.parse_args(argv)
 
@@ -456,8 +581,22 @@ def main(argv=None):
 
     try:
         cfg = load_config(args.config)
-        if args.demo:
-            cfg["provider"] = "demo"
+    except Exception as e:  # unreadable config file etc.
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if args.demo:
+        cfg["provider"] = "demo"
+
+    # --- pipe mode (VSCode extension): JSON in on stdin, JSONL out --------
+    if args.pipe:
+        try:
+            request = json.loads(sys.stdin.read())
+        except json.JSONDecodeError as e:
+            _pipe_emit(sys.stdout, {"type": "error", "message": f"bad JSON request: {e}"})
+            return 1
+        return run_pipe_mode(request, cfg, args.provider, args.model, sys.stdout)
+
+    try:
         spec = resolve_provider(cfg, args.provider, args.model)
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)

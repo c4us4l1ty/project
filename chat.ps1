@@ -18,7 +18,8 @@ param(
     [Parameter(Position = 0)][string]$File,
     [string]$Text,
     [string]$Config,
-    [switch]$Demo
+    [switch]$Demo,
+    [switch]$Pipe
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,7 @@ function Get-Turns([string]$Content) {
     $turns = New-Object System.Collections.ArrayList
     $current = $null
     foreach ($line in ($Content -split '\r?\n')) {
-        if ($line -match '^\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$') {
+        if ($line -match '^\s*(?:#|//|--|<!--)?\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$') {
             $marker = $Matches[1].ToLower()
             $role = if ($marker -in @('q','question','you','user')) { 'user' } else { 'assistant' }
             $current = @{ Role = $role; Lines = New-Object System.Collections.ArrayList }
@@ -100,7 +101,8 @@ $apiKey = $cfg['api_key']
 if (-not $apiKey -and $spec.Env) { $apiKey = [Environment]::GetEnvironmentVariable($spec.Env) }
 $systemPrompt = if ($cfg['system_prompt']) { $cfg['system_prompt'] } else { 'You are a helpful assistant chatting inside a plain-text file. Answer concisely and clearly.' }
 
-function Invoke-Chat([object[]]$Messages) {
+function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
+    $effectiveSystem = if ($SysOverride) { $SysOverride } else { $systemPrompt }
     if ($provider -eq 'demo') {
         $last = $Messages[-1].content
         return "[demo mode - no API was called]`nYou asked: $last`n`nThis is a pretend answer so you can test the whole loop offline. To get real answers, copy config.example.txt to config.txt in this folder, paste your API key there, set provider=, save, and run again."
@@ -108,16 +110,64 @@ function Invoke-Chat([object[]]$Messages) {
     if (-not $apiKey) { throw "No API key found for $provider. Put api_key=... in config.txt beside chat.ps1 (copy config.example.txt) or set $($spec.Env)." }
     if ($provider -eq 'anthropic') {
         $msgs = foreach ($m in $Messages) { @{ role = $m.role; content = $m.content } }
-        $body = @{ model = $model; max_tokens = 1024; system = $systemPrompt; messages = @($msgs) } | ConvertTo-Json -Depth 10
+        $body = @{ model = $model; max_tokens = 1024; system = $effectiveSystem; messages = @($msgs) } | ConvertTo-Json -Depth 10
         $resp = Invoke-RestMethod -Method Post -Uri $baseUrl -TimeoutSec 300 `
             -Headers @{ 'x-api-key' = $apiKey; 'anthropic-version' = '2023-06-01' } -ContentType 'application/json' -Body $body
         return (($resp.content | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join '')
     }
-    $all = @(@{ role = 'system'; content = $systemPrompt }) + @($Messages)
+    $all = @(@{ role = 'system'; content = $effectiveSystem }) + @($Messages)
     $body = @{ model = $model; messages = $all } | ConvertTo-Json -Depth 10
     $resp = Invoke-RestMethod -Method Post -Uri "$baseUrl/chat/completions" -TimeoutSec 300 `
         -Headers @{ Authorization = "Bearer $apiKey" } -ContentType 'application/json' -Body $body
     return $resp.choices[0].message.content
+}
+
+# --- pipe mode (VSCode extension): JSON in on stdin, JSONL out ---------
+if ($Pipe) {
+    try {
+        $raw = [Console]::In.ReadToEnd()
+        $req = $raw | ConvertFrom-Json
+        $mode = if ($req.mode) { [string]$req.mode } else { 'pending' }
+        $sysOverride = $null
+        $messages = @()
+        if ($mode -eq 'complete') {
+            $sysOverride = 'You are a code completion engine inside a text editor. Output ONLY the completed code: no explanations, no markdown fences, no commentary. Match the style and indentation of the surrounding code.'
+            $instr = if ($req.instruction) { [string]$req.instruction } else { 'Complete the code.' }
+            $parts = @()
+            if ($req.fileName) { $parts += "File: $($req.fileName)" }
+            $parts += "Instruction: $instr"
+            if ($req.codeBefore) { $parts += "--- code before the cursor/selection ---`n$($req.codeBefore)" }
+            if ($req.selection) { $parts += "--- code to complete or rewrite ---`n$($req.selection)" }
+            else { $parts += "--- code to continue from the cursor ---`n(output code that continues immediately from here)" }
+            if ($req.codeAfter) { $parts += "--- code after (context only; do not repeat it) ---`n$($req.codeAfter)" }
+            $parts += 'Output only the code, nothing else.'
+            $messages = @(@{ role = 'user'; content = ($parts -join "`n`n") })
+        } elseif ($mode -eq 'text') {
+            if (-not $req.text -or -not ([string]$req.text).Trim()) { throw 'text/question is empty' }
+            foreach ($t in @(Get-Turns ([string]$req.content))) { $messages += @{ role = $t.Role; content = $t.Text } }
+            $messages += @{ role = 'user'; content = ([string]$req.text).Trim() }
+        } else {
+            $turns2 = @(Get-Turns ([string]$req.content))
+            if ($turns2.Count -eq 0 -or $turns2[-1].Role -ne 'user') { throw "No unanswered Q: found in this file. Add a line like 'Q: your question' first." }
+            foreach ($t in $turns2) { $messages += @{ role = $t.Role; content = $t.Text } }
+        }
+        $answer = Invoke-Chat $messages $sysOverride
+        if ($mode -eq 'complete' -and $answer) {
+            $a = ([string]$answer).Trim()
+            if ($a.StartsWith('```')) {
+                $nlIdx = $a.IndexOf("`n")
+                if ($nlIdx -ge 0) { $a = $a.Substring($nlIdx + 1) }
+            }
+            if ($a.TrimEnd().EndsWith('```')) { $a = $a.TrimEnd(); $a = $a.Substring(0, $a.Length - 3) }
+            $answer = $a.TrimEnd()
+        }
+        @{ type = 'delta'; text = $answer } | ConvertTo-Json -Compress
+        @{ type = 'done' } | ConvertTo-Json -Compress
+    } catch {
+        @{ type = 'error'; message = $_.Exception.Message } | ConvertTo-Json -Compress
+        exit 1
+    }
+    exit 0
 }
 
 # --- main ---------------------------------------------------------------

@@ -3,6 +3,7 @@
 """
 
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -166,6 +167,79 @@ class TestEndToEndDemo(unittest.TestCase):
                 out2 = fh.read()
         self.assertEqual(rc2, 0)
         self.assertIn("You asked: What is the capital of Nepal?", out2)
+
+
+class TestCommentMarkers(unittest.TestCase):
+    def test_hash_comment_markers_in_python_files(self):
+        turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant"])
+        self.assertEqual(chat.pending_question(turns), None)
+
+    def test_slash_comment_markers_and_pending(self):
+        turns = chat.parse_turns("// Q: explain this function\n")
+        self.assertEqual(chat.pending_question(turns), "explain this function")
+
+
+class TestPipeMode(unittest.TestCase):
+    def run_pipe(self, request):
+        out = io.StringIO()
+        rc = chat.run_pipe_mode(request, {"provider": "demo"}, None, None, out)
+        events = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return rc, events
+
+    def test_pipe_pending_streams_deltas_then_done(self):
+        rc, events = self.run_pipe({"mode": "pending", "content": "Q: hi there\n"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[-1]["type"], "done")
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("[demo mode", answer)
+        self.assertIn("hi there", answer)
+
+    def test_pipe_pending_without_question_is_error_event(self):
+        rc, events = self.run_pipe({"mode": "pending", "content": "Q: done?\n\nA: yes.\n"})
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("No unanswered Q", events[-1]["message"])
+
+    def test_pipe_text_mode(self):
+        rc, events = self.run_pipe({"mode": "text", "content": "", "text": "why is the sky blue?"})
+        self.assertEqual(rc, 0)
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("why is the sky blue?", answer)
+
+    def test_pipe_unknown_mode_is_error_event(self):
+        rc, events = self.run_pipe({"mode": "bogus", "content": ""})
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-1]["type"], "error")
+
+
+class TestCompleteMode(unittest.TestCase):
+    def test_complete_messages_carry_instruction_and_context(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        msgs = chat.build_complete_messages(spec, {
+            "instruction": "sort by second element",
+            "fileName": "app.py",
+            "codeBefore": "items = [(1, 2)]\n",
+            "selection": "items.sort()",
+            "codeAfter": "print(items)\n",
+        })
+        body = msgs[0]["content"]
+        self.assertIn("sort by second element", body)
+        self.assertIn("items.sort()", body)
+        self.assertIn("do not repeat it", body)
+        self.assertTrue(all(m["role"] == "user" for m in msgs))
+
+    def test_strip_code_fences_streaming(self):
+        chunks = ["```python\nprint(1\n", ")\n``", "`"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "print(1\n)\n")
+
+    def test_strip_code_fences_noop_without_fences(self):
+        chunks = ["print(1)\n", "print(2)\n"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "print(1)\nprint(2)\n")
+
+    def test_strip_code_fences_single_chunk(self):
+        chunks = ["```\ncode```"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "code")
 
 
 class FakeResponse:
