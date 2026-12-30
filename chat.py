@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""
+Pendrive AI Chat -- chat with an AI inside a plain text file.
+
+Type a question after "Q:" in any .txt file, run this script on that
+file (the bundled VSCode/Zed tasks do it for you), and the answer is
+streamed in right below as "A: ...". Next question goes after the next
+"Q:" -- the whole conversation lives in the file, and previous Q/A
+pairs are sent to the model as history.
+
+Zero dependencies: only the Python 3 standard library is used, so
+there is nothing to `pip install` and nothing to download except
+Python itself (preinstalled on almost every Linux/macOS machine;
+on Windows the `py` launcher usually ships with it -- see chat.ps1
+for a no-Python fallback).
+
+Usage:
+    python3 chat.py chat.txt                 # answer the pending Q:
+    python3 chat.py --text "why is sky blue?" chat.txt
+                                             # append a new Q/A pair
+    python3 chat.py --text "why is sky blue?"# print answer to stdout
+    python3 chat.py --demo chat.txt          # offline fake answer
+
+Configuration (first match wins):
+    --config PATH | $AI_CONFIG | config.txt next to this script |
+    ./config.txt in the current directory | environment variables
+    (AI_PROVIDER / AI_API_KEY / AI_MODEL, or provider specific keys
+    like OPENROUTER_API_KEY). See config.example.txt.
+
+Providers: openrouter | openai (ChatGPT) | anthropic (Claude) |
+           nvidia (NIM) | ollama (local) | demo (offline fake)
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+VERSION = "1.0.0"
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful assistant chatting inside a plain-text file. "
+    "Answer concisely and clearly. Plain text or Markdown is fine."
+)
+
+# provider -> defaults. Everything here can be overridden in config.txt
+# (provider=, api_key=, model=, base_url=).
+PROVIDERS = {
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o-mini",
+        "env_key": "OPENROUTER_API_KEY",
+        "label": "OpenRouter",
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "env_key": "OPENAI_API_KEY",
+        "label": "OpenAI (ChatGPT)",
+    },
+    "anthropic": {
+        # Native Messages API (the OpenAI-compat endpoint at
+        # https://api.anthropic.com/v1 is only meant for testing).
+        "base_url": "https://api.anthropic.com/v1/messages",
+        "model": "claude-sonnet-4-5",
+        "env_key": "ANTHROPIC_API_KEY",
+        "label": "Anthropic (Claude)",
+    },
+    "nvidia": {
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "model": "meta/llama-3.1-8b-instruct",
+        "env_key": "NVIDIA_API_KEY",
+        "label": "NVIDIA NIM",
+    },
+    "ollama": {
+        "base_url": "http://localhost:11434/v1",
+        "model": "llama3.2",
+        "env_key": None,  # local, no key needed
+        "label": "Ollama (local)",
+    },
+    "demo": {
+        "base_url": "",
+        "model": "demo",
+        "env_key": None,  # offline fake, no key/network needed
+        "label": "Demo (offline)",
+    },
+}
+
+PROVIDER_ALIASES = {
+    "chatgpt": "openai",
+    "gpt": "openai",
+    "claude": "anthropic",
+    "nim": "nvidia",
+    "open-router": "openrouter",
+}
+
+USER_MARKERS = {"q", "question", "you", "user"}
+ASSISTANT_MARKERS = {"a", "answer", "assistant"}
+MARKER_RE = re.compile(
+    r"^\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$", re.IGNORECASE
+)
+
+
+class UsageError(Exception):
+    """Friendly, user-facing error (bad config, missing key, ...)."""
+
+
+# --------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------
+
+def parse_config_text(text):
+    """Parse simple `key=value` lines (# comments allowed)."""
+    cfg = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        cfg[key] = value
+    return cfg
+
+
+def find_config_file(explicit=None):
+    """Locate config.txt: explicit arg -> $AI_CONFIG -> next to this
+    script (i.e. the pendrive root) -> ./config.txt."""
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("AI_CONFIG"):
+        candidates.append(os.environ["AI_CONFIG"])
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.txt"))
+    candidates.append(os.path.join(os.getcwd(), "config.txt"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def load_config(explicit=None):
+    path = find_config_file(explicit)
+    cfg = {}
+    if path:
+        with open(path, encoding="utf-8-sig") as fh:
+            cfg = parse_config_text(fh.read())
+    # Environment overrides config file.
+    env_map = {
+        "provider": "AI_PROVIDER",
+        "api_key": "AI_API_KEY",
+        "model": "AI_MODEL",
+        "base_url": "AI_BASE_URL",
+    }
+    for key, env_name in env_map.items():
+        if os.environ.get(env_name):
+            cfg[key] = os.environ[env_name]
+    cfg["_config_path"] = path
+    return cfg
+
+
+def resolve_provider(cfg, cli_provider=None, cli_model=None):
+    """Merge config + env into a concrete provider description."""
+    name = (cli_provider or cfg.get("provider") or "openrouter").strip().lower()
+    name = PROVIDER_ALIASES.get(name, name)
+    if name not in PROVIDERS:
+        known = ", ".join(sorted(PROVIDERS))
+        raise UsageError(f"Unknown provider {name!r}. Known providers: {known}.")
+    spec = dict(PROVIDERS[name])
+    spec["name"] = name
+
+    # API key: config -> generic env -> provider-specific env.
+    api_key = cfg.get("api_key", "").strip()
+    if not api_key and spec.get("env_key"):
+        api_key = os.environ.get(spec["env_key"], "").strip()
+    spec["api_key"] = api_key
+
+    spec["model"] = (cli_model or cfg.get("model") or spec["model"]).strip()
+    spec["base_url"] = (cfg.get("base_url") or spec["base_url"]).strip().rstrip("/")
+    spec["system_prompt"] = cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
+
+    try:
+        spec["temperature"] = float(cfg.get("temperature", "0.7"))
+    except ValueError:
+        spec["temperature"] = 0.7
+    try:
+        spec["max_tokens"] = int(cfg.get("max_tokens")) if cfg.get("max_tokens") else None
+    except ValueError:
+        spec["max_tokens"] = None
+    try:
+        spec["max_turns"] = int(cfg.get("max_turns", "20"))
+    except ValueError:
+        spec["max_turns"] = 20
+
+    if name not in ("demo", "ollama") and not api_key:
+        where = cfg.get("_config_path") or "your config.txt"
+        raise UsageError(
+            f"No API key found for {spec['label']}.\n"
+            f"  Put it in {where}:   api_key=YOUR_KEY_HERE\n"
+            f"  (copy config.example.txt to config.txt and fill it in),\n"
+            f"  or set the {spec.get('env_key') or 'AI_API_KEY'} environment variable."
+        )
+    return spec
+
+
+# --------------------------------------------------------------------------
+# chat file format:  lines starting with "Q:" / "A:" (aliases allowed)
+# --------------------------------------------------------------------------
+
+def parse_turns(text):
+    """Split file text into [{'role': 'user'|'assistant', 'text': str}].
+
+    Anything before the first marker is a preamble and is ignored.
+    Empty turns (like the trailing "Q: " scaffold we leave ready for
+    the next question) are dropped.
+    """
+    turns = []
+    current = None
+    for line in text.splitlines():
+        m = MARKER_RE.match(line)
+        if m:
+            marker = m.group(1).lower()
+            role = "user" if marker in USER_MARKERS else "assistant"
+            current = {"role": role, "lines": [m.group(2)]}
+            turns.append(current)
+        elif current is not None:
+            current["lines"].append(line)
+    cleaned = []
+    for turn in turns:
+        body = "\n".join(turn["lines"]).strip()
+        if body:
+            cleaned.append({"role": turn["role"], "text": body})
+    return cleaned
+
+
+def pending_question(turns):
+    """The last user turn if it has no assistant reply yet, else None."""
+    if turns and turns[-1]["role"] == "user":
+        return turns[-1]["text"]
+    return None
+
+
+def build_messages(turns, spec, extra_user_text=None):
+    """Turn list -> provider messages, capped at max_turns, with any
+    consecutive same-role turns merged (some APIs insist on alternating)."""
+    history = list(turns)
+    if extra_user_text is not None:
+        history.append({"role": "user", "text": extra_user_text})
+    if spec["max_turns"] and len(history) > spec["max_turns"]:
+        history = history[-spec["max_turns"]:]
+    messages = []
+    for turn in history:
+        if messages and messages[-1]["role"] == turn["role"]:
+            messages[-1]["content"] += "\n\n" + turn["text"]
+        else:
+            messages.append({"role": turn["role"], "content": turn["text"]})
+    return messages
+
+
+def build_openai_payload(spec, messages, stream):
+    return {
+        "model": spec["model"],
+        "messages": [{"role": "system", "content": spec["system_prompt"]}] + messages,
+        "temperature": spec["temperature"],
+        "stream": stream,
+        **({"max_tokens": spec["max_tokens"]} if spec["max_tokens"] else {}),
+    }
+
+
+def build_anthropic_payload(spec, messages, stream):
+    return {
+        "model": spec["model"],
+        "max_tokens": spec["max_tokens"] or 1024,
+        "system": spec["system_prompt"],
+        "messages": messages,
+        "temperature": spec["temperature"],
+        "stream": stream,
+    }
+
+
+# --------------------------------------------------------------------------
+# HTTP streaming (stdlib urllib only)
+# --------------------------------------------------------------------------
+
+def _request(spec, url, payload, extra_headers):
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    headers.update(extra_headers)
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        return urllib.request.urlopen(req, timeout=300)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:500].strip()
+        raise UsageError(f"{spec['label']} returned HTTP {e.code}: {detail}") from e
+    except urllib.error.URLError as e:
+        raise UsageError(
+            f"Could not reach {spec['label']} at {url} ({e.reason}). "
+            "Check your internet connection / base_url."
+        ) from e
+
+
+def stream_openai_compat(spec, messages):
+    """Yield text chunks from an OpenAI-compatible chat-completions API."""
+    url = spec["base_url"] + "/chat/completions"
+    headers = {"Authorization": f"Bearer {spec['api_key']}"}
+    if spec["name"] == "openrouter":
+        headers["X-Title"] = "Pendrive AI Chat"
+    resp = _request(spec, url, build_openai_payload(spec, messages, True), headers)
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                delta = chunk.get("choices", [{}])[0].get("delta", {}) or {}
+                text = delta.get("content")
+                if text:
+                    yield text
+            elif line.startswith("{"):
+                # Server ignored stream=true and sent one JSON body.
+                try:
+                    data = json.loads(line)
+                    yield data["choices"][0]["message"]["content"]
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    continue
+
+
+def stream_anthropic(spec, messages):
+    """Yield text chunks from the native Anthropic Messages API."""
+    headers = {
+        "x-api-key": spec["api_key"],
+        "anthropic-version": "2023-06-01",
+    }
+    resp = _request(
+        spec, spec["base_url"], build_anthropic_payload(spec, messages, True), headers
+    )
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+            elif event.get("type") == "message_stop":
+                break
+
+
+def stream_demo(spec, messages):
+    """Offline fake answer, streamed word by word (no network, no key)."""
+    last = messages[-1]["content"] if messages else ""
+    answer = (
+        "[demo mode - no API was called]\n"
+        f"You asked: {last[:300]}\n\n"
+        "This is a pretend answer so you can test the whole loop offline. "
+        "To get real answers, copy config.example.txt to config.txt in this "
+        "folder, paste your API key there, set provider= (openrouter, "
+        "openai, anthropic or nvidia), save, and run me again."
+    )
+    for word in answer.split(" "):
+        yield word + " "
+
+
+def make_stream(spec, messages):
+    if spec["name"] == "demo":
+        return stream_demo(spec, messages)
+    if spec["name"] == "anthropic":
+        return stream_anthropic(spec, messages)
+    return stream_openai_compat(spec, messages)
+
+
+# --------------------------------------------------------------------------
+# writing answers back into the file
+# --------------------------------------------------------------------------
+
+def detect_newline(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def separator(content, nl):
+    """Newlines needed so the next block starts after a blank line."""
+    if not content:
+        return ""
+    if content.endswith(nl + nl):
+        return ""
+    if content.endswith(nl):
+        return nl
+    return nl + nl
+
+
+def answer_into_file(path, prefix, chunk_factory, nl):
+    """Append prefix (e.g. blank line + 'A: '), stream the answer in,
+    then leave a fresh 'Q: ' scaffold for the next question."""
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        fh.write(prefix)
+        fh.flush()
+        got_any = False
+        try:
+            for chunk in chunk_factory():
+                fh.write(chunk)
+                fh.flush()
+                got_any = True
+            if not got_any:
+                fh.write("(empty response from the model)")
+        except UsageError as e:
+            fh.write(f"{nl}{nl}(error: {e})")
+            fh.flush()
+            raise
+        fh.write(f"{nl}{nl}Q: ")
+        fh.flush()
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="chat.py",
+        description="Answer the pending 'Q:' in a text file, in place.",
+        epilog="Providers: openrouter | openai | anthropic | nvidia | ollama | demo",
+    )
+    parser.add_argument("file", nargs="?", help="chat .txt file to answer in")
+    parser.add_argument("--text", metavar="QUESTION",
+                        help="append this as a new Q: and answer it")
+    parser.add_argument("--config", metavar="PATH", help="config file (default: config.txt beside chat.py)")
+    parser.add_argument("--provider", help="override provider from config/env")
+    parser.add_argument("--model", help="override model from config/env")
+    parser.add_argument("--demo", action="store_true", help="offline fake answer (no key/network)")
+    parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
+    args = parser.parse_args(argv)
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+    try:
+        cfg = load_config(args.config)
+        if args.demo:
+            cfg["provider"] = "demo"
+        spec = resolve_provider(cfg, args.provider, args.model)
+    except UsageError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    # --- mode 1: --text QUESTION [FILE] -----------------------------------
+    if args.text is not None:
+        if not args.text.strip():
+            print("error: --text is empty", file=sys.stderr)
+            return 1
+        if args.file:
+            content = ""
+            if os.path.isfile(args.file):
+                with open(args.file, encoding="utf-8-sig") as fh:
+                    content = fh.read()
+            nl = detect_newline(content)
+            turns = parse_turns(content)
+            messages = build_messages(turns, spec, extra_user_text=args.text.strip())
+            prefix = (
+                separator(content, nl)
+                + f"Q: {args.text.strip()}{nl}{nl}A: "
+            )
+            try:
+                answer_into_file(args.file, prefix, lambda: make_stream(spec, messages), nl)
+            except UsageError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 1
+            print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+            return 0
+        messages = build_messages([], spec, extra_user_text=args.text.strip())
+        try:
+            for chunk in make_stream(spec, messages):
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+        except UsageError as e:
+            print(f"\nerror: {e}", file=sys.stderr)
+            return 1
+        print()
+        return 0
+
+    # --- mode 2: answer pending Q: in FILE --------------------------------
+    if not args.file:
+        parser.print_help(sys.stderr)
+        return 2
+    if not os.path.isfile(args.file):
+        print(f"error: file not found: {args.file}", file=sys.stderr)
+        return 1
+    with open(args.file, encoding="utf-8-sig") as fh:
+        content = fh.read()
+    nl = detect_newline(content)
+    turns = parse_turns(content)
+    if pending_question(turns) is None:
+        if not turns:
+            print(
+                "error: no 'Q:' question found in this file.\n"
+                "Add a line like:  Q: What is the capital of Nepal?",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "error: nothing to answer - the last Q: already has an A:.\n"
+                "Type your next question after the trailing 'Q: ' and run again.",
+                file=sys.stderr,
+            )
+        return 1
+    messages = build_messages(turns, spec)
+    prefix = separator(content, nl) + "A: "
+    try:
+        answer_into_file(args.file, prefix, lambda: make_stream(spec, messages), nl)
+    except UsageError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

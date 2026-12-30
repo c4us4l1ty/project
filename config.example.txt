@@ -1,0 +1,54 @@
+# ============================================================
+#  Pendrive AI Chat -- example config
+#  Copy this file to "config.txt" in this same folder and
+#  fill in your API key. config.txt is git-ignored so your
+#  key never gets committed by accident.
+#
+#  SECURITY: your key sits in plaintext on this pendrive.
+#  - Use a provider key with a low spending limit (or free tier)
+#  - Don't lose the pendrive / don't share this folder with keys in it
+# ============================================================
+
+# --- pick one provider: openrouter | openai | anthropic | nvidia | ollama
+provider=openrouter
+
+# --- paste your API key here
+api_key=PASTE_YOUR_API_KEY_HERE
+
+# --- model (edit per provider; examples below)
+model=openai/gpt-4o-mini
+
+# --- optional extras (all can be deleted)
+# base_url=https://openrouter.ai/api/v1
+# temperature=0.7
+# max_tokens=1024
+# max_turns=20
+# system_prompt=You are a helpful assistant. Answer concisely.
+
+# ============================================================
+#  Provider cheat-sheet (set provider=, api_key= and model=):
+#
+#  openrouter  model=openai/gpt-4o-mini
+#              model=anthropic/claude-sonnet-4.5
+#              model=meta-llama/llama-3.3-70b-instruct:free   (free!)
+#              -> get a key at https://openrouter.ai/keys
+#
+#  openai      model=gpt-4o-mini            (ChatGPT API)
+#              model=gpt-4o
+#              -> https://platform.openai.com/api-keys
+#
+#  anthropic   model=claude-sonnet-4-5      (Claude API)
+#              model=claude-opus-4-1
+#              -> https://console.anthropic.com/settings/keys
+#
+#  nvidia      model=meta/llama-3.1-8b-instruct
+#              model=meta/llama-3.3-70b-instruct
+#              -> https://build.nvidia.com/settings (free tier!)
+#
+#  ollama      model=llama3.2   (runs locally, no key, no internet,
+#              but you must install Ollama + pull the model once)
+#
+#  Instead of this file you can also use environment variables:
+#  OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY /
+#  NVIDIA_API_KEY, plus AI_PROVIDER and AI_MODEL.
+# ============================================================

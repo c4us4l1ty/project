@@ -1,0 +1,20 @@
+# ============================================================
+#  Pendrive AI Chat -- your conversation lives in this file.
+#
+#  HOW TO USE
+#  1. Type your question after "Q:" below.
+#  2. Save (Ctrl+S).
+#  3. Run the editor task:
+#       VSCode: Ctrl+Shift+P -> "Tasks: Run Task" -> "AI: Ask ..."
+#               (or your Ctrl+Alt+A keybinding, see README)
+#       Zed:    Ctrl+Shift+P -> "task: spawn" -> "AI: Ask ..."
+#  4. The answer streams in below as "A:" and a fresh "Q:" is
+#     left ready for your next question. That's the whole loop!
+#
+#  Lines starting with # (like these) are ignored by the script.
+#  You can ALSO just use the terminal:
+#       sh start.sh chat.txt        (Linux/macOS)
+#       start.bat chat.txt          (Windows)
+# ============================================================
+
+Q: Say hello and tell me one fun fact about Nepal.

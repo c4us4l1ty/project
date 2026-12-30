@@ -1,0 +1,7 @@
+# Real config with your API key -- never commit this!
+config.txt
+.env
+
+# Personal conversation scratch files (chat.txt stays tracked as the example)
+*.chat
+__pycache__/

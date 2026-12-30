@@ -1,0 +1,23 @@
+[
+  {
+    "label": "AI: Ask (answer last Q in this file)",
+    "command": "sh start.sh \"$ZED_FILE\"",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "AI: Ask about selected text",
+    "command": "sh start.sh --text \"$ZED_SELECTED_TEXT\" \"$ZED_FILE\"",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  },
+  {
+    "label": "AI: Ask (Windows)",
+    "command": "py -3 chat.py \"$ZED_FILE\"",
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "allow_concurrent_runs": false,
+    "reveal": "always"
+  }
+]
