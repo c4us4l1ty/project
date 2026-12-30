@@ -1,24 +1,45 @@
 # ============================================================
 #  Pendrive AI Chat -- example config
-#  Copy this file to "config.txt" in this same folder and
-#  fill in your API key. config.txt is git-ignored so your
-#  key never gets committed by accident.
+#  Copy this file to "config.txt" in this same folder.
+#  config.txt is git-ignored so your keys never get committed.
 #
-#  SECURITY: your key sits in plaintext on this pendrive.
-#  - Use a provider key with a low spending limit (or free tier)
+#  SECURITY: keys sit in plaintext on this pendrive.
+#  - Use free-tier / low-limit keys only
 #  - Don't lose the pendrive / don't share this folder with keys in it
 # ============================================================
 
-# --- pick one provider: openrouter | openai | anthropic | nvidia | ollama
-provider=openrouter
+# ============================================================
+#  RECOMMENDED: FREE ROUTING (OpenRouter free + NVIDIA free)
+#  One line: provider=free  ->  built-in fallback chain:
+#    openrouter/free (OpenRouter picks a working free model),
+#    then specific OpenRouter :free models, then NVIDIA models.
+#  Failures BEFORE any output (model gone, 429 rate-limit, timeout,
+#  empty response) automatically fall through to the next entry.
+#  Paste BOTH keys below (entries without a key are skipped):
+# ============================================================
+provider=free
 
-# --- paste your API key here
-api_key=PASTE_YOUR_API_KEY_HERE
+openrouter_key=PASTE_OPENROUTER_KEY_HERE
+nvidia_key=PASTE_NVIDIA_KEY_HERE
 
-# --- model (edit per provider; examples below)
-model=openai/gpt-4o-mini
+# auto_free=true   # also discover today's OpenRouter :free models live
+                   # (cached 24h in .free-models-cache.json next to this file;
+                   #  python only -- the PowerShell fallback uses the static chain)
+# timeout=60       # seconds per route attempt (default in route mode)
 
-# --- optional extras (all can be deleted)
+# --- custom chain instead of the preset (any providers/models):
+# route=openrouter:openrouter/free, openrouter:z-ai/glm-5.3:free, nvidia:meta/llama-3.3-70b-instruct, demo
+# (appending ,demo makes the offline fake the last resort -- answers then
+#  say "[demo mode]" instead of failing; handy when every free model is down)
+
+# --- single shared key (legacy/simple setups only):
+# In a multi-entry route a shared api_key is intentionally NOT sent to
+# every provider -- use openrouter_key=/nvidia_key= above, or env vars
+# OPENROUTER_API_KEY / NVIDIA_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY.
+# api_key=PASTE_YOUR_API_KEY_HERE
+
+# --- optional extras (single-provider mode; all can be deleted)
+# model=openai/gpt-4o-mini
 # base_url=https://openrouter.ai/api/v1
 # temperature=0.7
 # max_tokens=1024
@@ -26,29 +47,27 @@ model=openai/gpt-4o-mini
 # system_prompt=You are a helpful assistant. Answer concisely.
 
 # ============================================================
-#  Provider cheat-sheet (set provider=, api_key= and model=):
+#  Cheat-sheet (single-provider mode + custom routes)
 #
-#  openrouter  model=openai/gpt-4o-mini
-#              model=anthropic/claude-sonnet-4.5
-#              model=meta-llama/llama-3.3-70b-instruct:free   (free!)
-#              -> get a key at https://openrouter.ai/keys
+#  provider=openrouter
+#    model=openrouter/free                (server picks a working free model)
+#    model=z-ai/glm-5.3:free              (free list rotates often -- check
+#    model=nvidia/nemotron-3.5-lightning:free   openrouter.ai/models)
+#    model=openai/gpt-4o-mini             (paid examples)
+#    -> key at https://openrouter.ai/keys
+#    FREE LIMITS: 20/min; 50/day if you've bought <$10 credits ever,
+#    else 1,000/day. FAILED attempts count toward the daily cap --
+#    that's why provider=free / openrouter/free goes first.
 #
-#  openai      model=gpt-4o-mini            (ChatGPT API)
-#              model=gpt-4o
-#              -> https://platform.openai.com/api-keys
+#  provider=nvidia   (free for prototyping, ~40/min, no credits)
+#    model=nvidia/nemotron-3.5-lightning-30b-a3b
+#    model=meta/llama-3.3-70b-instruct
+#    model=deepseek-ai/deepseek-v4.1-flash
+#    model=openai/gpt-oss-120b
+#    -> key at https://build.nvidia.com/settings (starts nvapi-)
 #
-#  anthropic   model=claude-sonnet-4-5      (Claude API)
-#              model=claude-opus-4-1
-#              -> https://console.anthropic.com/settings/keys
-#
-#  nvidia      model=meta/llama-3.1-8b-instruct
-#              model=meta/llama-3.3-70b-instruct
-#              -> https://build.nvidia.com/settings (free tier!)
-#
-#  ollama      model=llama3.2   (runs locally, no key, no internet,
-#              but you must install Ollama + pull the model once)
-#
-#  Instead of this file you can also use environment variables:
-#  OPENROUTER_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY /
-#  NVIDIA_API_KEY, plus AI_PROVIDER and AI_MODEL.
+#  provider=openai      model=gpt-4o-mini
+#  provider=anthropic   model=claude-sonnet-4-5
+#  provider=ollama      model=llama3.2    (local, no key/internet)
+#  provider=demo        (offline fake answers, for testing the loop)
 # ============================================================

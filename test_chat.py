@@ -293,6 +293,215 @@ class TestBugHuntFixes(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class TestFreeRouting(unittest.TestCase):
+    """route=/provider=free fallback chains + OpenRouter free discovery."""
+
+    def resolve(self, cfg):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            return chat.resolve_route(cfg)
+
+    def fake_specs(self, behavior, calls):
+        """Build 2 real specs (openrouter+nvidia) with a fake make_stream."""
+        cfg = {"route": "openrouter:openrouter/free,nvidia:meta/llama-3.3-70b-instruct",
+               "openrouter_key": "sk-or", "nvidia_key": "nvapi"}
+        specs, _notes = self.resolve(cfg)
+
+        def fake_make_stream(spec, messages):
+            calls.append(spec["name"])
+            action = behavior[spec["name"]]
+            if action == "fail404":
+                raise chat.UsageError("OpenRouter returned HTTP 404: model gone")
+                yield  # unreachable; makes this a generator
+            elif action == "empty":
+                yield "  \n "
+            elif action == "midfail":
+                yield "partial "
+                raise chat.UsageError("connection reset mid-stream")
+            else:
+                yield from action
+        return specs, fake_make_stream
+
+    # -- route parsing / resolution -------------------------------------
+    def test_parse_route_value_splits_on_first_colon_only(self):
+        entries = chat.parse_route_value(
+            "openrouter:z-ai/glm-5.3:free, nvidia:meta/llama-3.3-70b-instruct, demo"
+        )
+        self.assertEqual(entries, [
+            ("openrouter", "z-ai/glm-5.3:free"),
+            ("nvidia", "meta/llama-3.3-70b-instruct"),
+            ("demo", None),
+        ])
+
+    def test_legacy_single_provider_unchanged(self):
+        specs, notes = self.resolve({"provider": "openai", "api_key": "sk-x"})
+        self.assertEqual(len(specs), 1)
+        self.assertEqual(specs[0]["name"], "openai")
+        self.assertEqual(notes, [])
+
+    def test_free_preset_chain_shape_and_timeouts(self):
+        specs, _ = self.resolve({"provider": "free", "openrouter_key": "sk-or", "nvidia_key": "nvapi"})
+        self.assertEqual(specs[0]["name"], "openrouter")
+        self.assertEqual(specs[0]["model"], "openrouter/free")
+        self.assertTrue(any(s["name"] == "nvidia" for s in specs))
+        for s in specs:
+            if s["name"] == "openrouter":
+                self.assertTrue(s["model"] == "openrouter/free" or s["model"].endswith(":free"), s["model"])
+            self.assertEqual(s["timeout"], 60)  # multi-entry default: fail fast
+
+    def test_free_preset_skips_providers_without_keys(self):
+        specs, notes = self.resolve({"provider": "free", "nvidia_key": "nvapi"})
+        self.assertTrue(specs)
+        self.assertTrue(all(s["name"] == "nvidia" for s in specs))
+        self.assertTrue(any("openrouter" in n and "skipped" in n for n in notes))
+
+    def test_route_missing_key_skipped_demo_survives(self):
+        specs, notes = self.resolve({"route": "openrouter:openrouter/free,demo"})
+        self.assertEqual([s["name"] for s in specs], ["demo"])
+        self.assertTrue(any("openrouter" in n for n in notes))
+
+    def test_route_unknown_provider_skipped(self):
+        specs, notes = self.resolve({"route": "bogus:model,demo"})
+        self.assertEqual([s["name"] for s in specs], ["demo"])
+        self.assertTrue(any("unknown provider" in n for n in notes))
+
+    def test_route_all_unusable_raises(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(chat.UsageError) as ctx:
+                chat.resolve_route({"route": "bogus:x,openrouter:y"})
+        self.assertIn("no usable", str(ctx.exception))
+
+    def test_multi_route_never_sends_shared_api_key_to_wrong_provider(self):
+        cfg = {"route": "openrouter:openrouter/free,nvidia:meta/llama-3.3-70b-instruct",
+               "api_key": "shared-secret"}
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(chat.UsageError):
+                chat.resolve_route(cfg)  # both skipped: shared key not used multi-entry
+        cfg["openrouter_key"] = "sk-or-only"
+        specs, _ = self.resolve(cfg)
+        self.assertEqual([s["name"] for s in specs], ["openrouter"])
+        self.assertEqual(specs[0]["api_key"], "sk-or-only")
+
+    def test_single_entry_route_uses_shared_api_key(self):
+        specs, _ = self.resolve({"route": "openrouter:openrouter/free", "api_key": "sk-shared"})
+        self.assertEqual(specs[0]["api_key"], "sk-shared")
+
+    def test_bare_free_inside_route_expands_and_dedupes(self):
+        specs, _ = self.resolve({"route": "free,free,demo",
+                                  "openrouter_key": "a", "nvidia_key": "b"})
+        pairs = [(s["name"], s["model"]) for s in specs]
+        self.assertEqual(len(pairs), len(set(pairs)))
+        self.assertEqual(pairs[0], ("openrouter", "openrouter/free"))
+        self.assertEqual(pairs[-1], ("demo", specs[-1]["model"]))
+
+    def test_config_timeout_overrides_route_default(self):
+        specs, _ = self.resolve({"provider": "free", "openrouter_key": "a",
+                                  "nvidia_key": "b", "timeout": "7"})
+        self.assertTrue(all(s["timeout"] == 7 for s in specs))
+
+    # -- OpenRouter free discovery ---------------------------------------
+    def test_parse_openrouter_free_models_filters(self):
+        payload = {"data": [
+            {"id": "z-ai/glm-5.3:free", "context_length": 1048576},
+            {"id": "some/embed-model:free", "context_length": 1048576},
+            {"id": "tiny/model:free", "context_length": 2048},
+            {"id": "paid/model", "context_length": 1048576},
+            {"id": "voice/tts-thing:free", "context_length": 1048576},
+            {"id": "google/gemma-4-31b-it:free", "context_length": 262144},
+        ]}
+        self.assertEqual(chat.parse_openrouter_free_models(payload),
+                         ["z-ai/glm-5.3:free", "google/gemma-4-31b-it:free"])
+        self.assertEqual(chat.parse_openrouter_free_models(None), [])
+        self.assertEqual(chat.parse_openrouter_free_models({"nope": 1}), [])
+
+    def test_discover_uses_fresh_cache_without_fetching(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"_config_path": os.path.join(tmp, "config.txt")}
+            cache = chat._free_cache_path(cfg)
+            chat._write_free_cache(cache, chat.time.time(), ["x/y:free"])
+            with unittest.mock.patch.object(chat, "_fetch_json",
+                                             side_effect=AssertionError("must not fetch")):
+                self.assertEqual(chat.discover_openrouter_free(cfg), ["x/y:free"])
+
+    def test_discover_fetches_caches_and_survives_outage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {"_config_path": os.path.join(tmp, "config.txt")}
+            payload = {"data": [{"id": "z-ai/glm-5.3:free", "context_length": 999999}]}
+            with unittest.mock.patch.object(chat, "_fetch_json", return_value=payload):
+                self.assertEqual(chat.discover_openrouter_free(cfg), ["z-ai/glm-5.3:free"])
+            # outage afterwards: stale cache still served
+            with unittest.mock.patch.object(chat, "_fetch_json", side_effect=OSError("down")):
+                self.assertEqual(chat.discover_openrouter_free(cfg), ["z-ai/glm-5.3:free"])
+            # and with cache expired + outage: forced-expire by rewriting ts=0
+            chat._write_free_cache(chat._free_cache_path(cfg), 0, ["old/model:free"])
+            with unittest.mock.patch.object(chat, "_fetch_json", side_effect=OSError("down")):
+                self.assertEqual(chat.discover_openrouter_free(cfg), ["old/model:free"])
+
+    # -- routed_stream fallback semantics ----------------------------------
+    def test_routed_stream_falls_back_on_pre_token_failure(self):
+        calls = []
+        specs, fake = self.fake_specs({"openrouter": "fail404", "nvidia": ["hel", "lo"]}, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "hello")
+        self.assertEqual(calls, ["openrouter", "nvidia"])
+        self.assertTrue(specs[1].get("used"))
+        self.assertFalse(specs[0].get("used"))
+
+    def test_routed_stream_empty_response_falls_through_cleanly(self):
+        calls = []
+        specs, fake = self.fake_specs({"openrouter": "empty", "nvidia": ["ok"]}, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "ok")  # whitespace from the dead attempt never surfaces
+
+    def test_routed_stream_mid_stream_failure_propagates_no_retry(self):
+        calls = []
+        specs, fake = self.fake_specs({"openrouter": "midfail", "nvidia": ["never"]}, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            gen = chat.routed_stream(specs, lambda s: [])
+            self.assertEqual(next(gen), "partial ")
+            with self.assertRaises(chat.UsageError):
+                next(gen)
+        self.assertEqual(calls, ["openrouter"])  # nvidia never attempted
+
+    def test_routed_stream_all_fail_aggregates_errors(self):
+        calls = []
+        specs, fake = self.fake_specs({"openrouter": "fail404", "nvidia": "empty"}, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            with self.assertRaises(chat.UsageError) as ctx:
+                list(chat.routed_stream(specs, lambda s: [], notes=["openrouter:model skipped (no key)"]))
+        msg = str(ctx.exception)
+        self.assertIn("All route entries failed", msg)
+        self.assertIn("404", msg)
+        self.assertIn("empty response", msg)
+        self.assertIn("skipped", msg)
+
+    # -- pipe + CLI integration ----------------------------------------------
+    def test_pipe_route_falls_back_to_demo(self):
+        cfg = {"route": "openrouter:openrouter/free,demo"}
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            rc = chat.run_pipe_mode({"mode": "pending", "content": "Q: hi\n"}, cfg, None, None, out)
+        events = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(rc, 0)
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("[demo mode", answer)
+
+    def test_cli_route_single_demo_answers_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfgp = os.path.join(tmp, "config.txt")
+            with open(cfgp, "w", encoding="utf-8") as fh:
+                fh.write("route=demo\n")
+            chatp = os.path.join(tmp, "chat.txt")
+            with open(chatp, "w", encoding="utf-8") as fh:
+                fh.write("Q: hello route\n")
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                rc = chat.main(["--config", cfgp, chatp])
+            self.assertEqual(rc, 0)
+            with open(chatp, encoding="utf-8") as fh:
+                self.assertIn("A: [demo mode", fh.read())
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")
