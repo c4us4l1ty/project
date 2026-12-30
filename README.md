@@ -64,6 +64,27 @@ watcher into that project's `.idea/`. Restart PyCharm once after installing.
 registers the same thing as entries in Zed's **global** `tasks.json`
 (user-level, all projects): "Pendrive AI: Ask …" via `task: spawn`.
 
+### Zero-install mode — the pendrive watcher (nothing installed) ⭐
+
+Don't want the VSCode extension or any editor setup at all? Double-click
+**`watch.bat`** (Windows) or run **`sh watch.sh`** (Linux/macOS) on the
+pendrive **once per session**. Nothing is installed anywhere — the watcher
+runs from the stick, polls your Desktop/Documents/Downloads recursively
+(add folders via `watch=` in `config.txt` or as arguments, e.g.
+`watch.bat C:\school`), and when a **saved** file contains an unanswered
+`Q:` (or `# Q:` in code) it answers it in place. Works in every editor —
+even Notepad — because it only looks at files on disk, not inside the apps.
+Close the window / Ctrl+C to stop. No Python on the Windows box? `watch.ps1`
+does the same job through `chat.ps1`.
+
+Honest limit: no program can auto-start the instant a USB stick is plugged
+in — Windows and the Linux/macOS desktops deliberately block USB autorun
+for security, so one double-click is the minimum possible. After that one
+click everything is automatic: create a folder/file in a watched folder,
+type `Q: …`, save, answer appears. (Same PC daily? You may *optionally*
+drop a shortcut to `watch.bat` in your Startup folder yourself — visible
+and removable; the watcher itself never hides or installs anything.)
+
 ### Mode B — Workspace mode (no install at all) — the original trick
 
 Open the *pendrive folder itself* as the project in VSCode/Zed, edit
@@ -286,13 +307,14 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-76 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+81 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
 routed-stream fallback semantics (pre-token retry, empty fall-through,
 mid-stream propagation, all-fail aggregation, multi-account key
-expansion and the account circuit breaker),
+expansion and the account circuit breaker, zero-install watcher
+roots/filtering and its save→answer loop),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
 mode, and both SSE streaming parsers against a mocked HTTP layer.
 

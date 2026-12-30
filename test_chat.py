@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 import unittest.mock
 import urllib.error
@@ -663,6 +664,96 @@ class TestMultiAccount(unittest.TestCase):
         self.assertEqual(rc, 0)
         answer = "".join(e["text"] for e in events if e["type"] == "delta")
         self.assertIn("[demo mode", answer)
+
+
+class TestWatchMode(unittest.TestCase):
+    """Zero-install --watch: roots, filtering, save->answer loop."""
+
+    def demo_stream_for(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            specs, notes = chat.resolve_route({"route": "demo"})
+        return chat.stream_factory(specs, notes)
+
+    def test_roots_from_args_then_config_skipping_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = os.path.join(tmp, "a"); b = os.path.join(tmp, "b")
+            os.mkdir(a); os.mkdir(b)
+            cfg = {"watch": f"{b}, {tmp}/nope,"}
+            self.assertEqual(chat.default_watch_roots(cfg, [a]), [a, b])
+            self.assertEqual(chat.default_watch_roots(cfg, []), [b])
+
+    def test_roots_default_user_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("Desktop", "Documents", "Downloads"):
+                os.mkdir(os.path.join(tmp, name))
+            with unittest.mock.patch.dict(os.environ, {"HOME": tmp}, clear=True):
+                roots = chat.default_watch_roots({})
+            self.assertEqual(roots, [os.path.join(tmp, n)
+                                     for n in ("Desktop", "Documents", "Downloads")])
+
+    def test_iter_watch_files_filters_junk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def touch(rel):
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("x")
+                return path
+            keep = {touch("notes.txt"), touch("code.py"), touch("sub/deep.md")}
+            touch("data.json")                 # not a chat format
+            touch("node_modules/pkg/readme.txt")
+            touch(".hidden/secret.txt")
+            big = touch("big.log")
+            with open(big, "r+b") as fh:
+                fh.truncate(chat.WATCH_MAX_BYTES + 1)
+            self.assertEqual(set(chat.iter_watch_files([tmp])), keep)
+
+    def test_answer_pending_file_true_then_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("Q: hello watcher\n")
+            stream_for = self.demo_stream_for()
+            self.assertTrue(chat.answer_pending_file(path, stream_for))
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn("A: [demo mode", fh.read())
+            self.assertFalse(chat.answer_pending_file(path, stream_for))
+
+    def test_run_watch_answers_file_saved_after_start(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=chat.run_watch,
+                args=({}, self.demo_stream_for(), [tmp]),
+                kwargs=dict(interval=0.05, settle=0.15, stop_event=stop,
+                            log=lambda msg: None),
+                daemon=True,
+            )
+            thread.start()
+            try:
+                time.sleep(0.3)  # let the watcher baseline the empty folder
+                notes = os.path.join(tmp, "notes.txt")
+                with open(notes, "w", encoding="utf-8") as fh:
+                    fh.write("Q: hello watcher\n")
+                other = os.path.join(tmp, "plain.txt")
+                with open(other, "w", encoding="utf-8") as fh:
+                    fh.write("no question here\n")
+                deadline = time.time() + 4
+                answered = False
+                while time.time() < deadline:
+                    with open(notes, encoding="utf-8") as fh:
+                        if "A: [demo mode" in fh.read():
+                            answered = True
+                            break
+                    time.sleep(0.05)
+                self.assertTrue(answered, "watcher never answered the saved file")
+            finally:
+                stop.set()
+                thread.join(timeout=3)
+            self.assertFalse(thread.is_alive())
+            with open(other, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "no question here\n")
 
 
 class TestCommentMarkers(unittest.TestCase):

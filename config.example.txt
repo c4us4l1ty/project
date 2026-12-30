@@ -34,6 +34,13 @@ nvidia_key=PASTE_NVIDIA_KEY_HERE
                    #  python only -- the PowerShell fallback uses the static chain)
 # timeout=60       # seconds per route attempt (default in route mode)
 
+# --- ZERO-INSTALL WATCHER (no editor extension needed) ---
+# Double-click watch.bat (Windows) or run:  sh watch.sh
+# It runs FROM the pendrive and answers any saved file with an unanswered
+# Q: inside the watched folders -- in every editor, even Notepad.
+# watch=C:\Users\you\school,C:\Users\you\Documents\homework   (extra folders)
+# watch_interval=1                                            (poll seconds)
+
 # --- custom chain instead of the preset (any providers/models):
 # route=openrouter:openrouter/free, openrouter:z-ai/glm-5.3:free, nvidia:meta/llama-3.3-70b-instruct, demo
 # (appending ,demo makes the offline fake the last resort -- answers then
