@@ -502,6 +502,169 @@ class TestFreeRouting(unittest.TestCase):
                 self.assertIn("A: [demo mode", fh.read())
 
 
+class TestMultiAccount(unittest.TestCase):
+    """Several API keys per provider (accounts): expansion + failover."""
+
+    def resolve(self, cfg):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            return chat.resolve_route(cfg)
+
+    def account_specs(self, behavior, calls):
+        """2 OpenRouter models x 2 accounts + 1 NVIDIA, fake make_stream
+        dispatched on (model, account). behavior values: '429' | '404' |
+        'down' | 'slow' | list of chunks."""
+        cfg = {
+            "route": "openrouter:m/one,openrouter:m/two,nvidia:meta/llama-3.3-70b-instruct",
+            "openrouter_keys": "or-k1,or-k2",
+            "nvidia_key": "nv-k1",
+        }
+        specs, _ = self.resolve(cfg)
+
+        def fake_make_stream(spec, messages):
+            ident = (spec["model"], spec.get("account"))
+            calls.append(ident)
+            action = behavior[ident]
+            if action == "429":
+                raise chat.UsageError("OpenRouter returned HTTP 429: daily cap reached")
+                yield  # unreachable; generator marker
+            elif action == "404":
+                raise chat.UsageError("OpenRouter returned HTTP 404: model gone")
+                yield
+            elif action == "down":
+                raise chat.UsageError("Could not reach OpenRouter at https://x (Name or service not known). Check")
+                yield
+            elif action == "slow":
+                raise chat.UsageError("Could not reach OpenRouter at https://x (timed out). Check")
+                yield
+            else:
+                yield from action
+        return specs, fake_make_stream
+
+    # -- provider_keys -----------------------------------------------------
+    def test_provider_keys_singular_plural_env_and_dedupe(self):
+        cfg = {"openrouter_key": "k1", "openrouter_keys": "k2, k3 ,k1"}
+        with unittest.mock.patch.dict(os.environ, {"OPENROUTER_API_KEYS": "k4,k2"}, clear=True):
+            self.assertEqual(chat.provider_keys(cfg, "openrouter"), ["k1", "k2", "k3", "k4"])
+        with unittest.mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "env1"}, clear=True):
+            self.assertEqual(chat.provider_keys({}, "openrouter"), ["env1"])
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(chat.provider_keys({"api_key": "shared"}, "openrouter"), [])
+
+    # -- route expansion -----------------------------------------------------
+    def test_route_expands_each_entry_across_accounts_in_order(self):
+        cfg = {"route": "openrouter:openrouter/free,nvidia:meta/llama-3.3-70b-instruct",
+               "openrouter_keys": "k1,k2,k3", "nvidia_key": "nv1"}
+        specs, _ = self.resolve(cfg)
+        got = [(s["model"], s["api_key"], s.get("account")) for s in specs]
+        self.assertEqual(got, [
+            ("openrouter/free", "k1", 1),
+            ("openrouter/free", "k2", 2),
+            ("openrouter/free", "k3", 3),
+            ("meta/llama-3.3-70b-instruct", "nv1", None),
+        ])
+
+    def test_free_preset_three_or_accounts_plus_nvidia(self):
+        cfg = {"provider": "free", "openrouter_keys": "a,b,c", "nvidia_key": "nv"}
+        specs, _ = self.resolve(cfg)
+        first3 = specs[:3]
+        self.assertEqual([s["model"] for s in first3], ["openrouter/free"] * 3)
+        self.assertEqual([s["api_key"] for s in first3], ["a", "b", "c"])
+        self.assertEqual([s["account"] for s in first3], [1, 2, 3])
+        self.assertTrue(any(s["name"] == "nvidia" for s in specs))
+        self.assertTrue(all(s.get("account") is None for s in specs if s["name"] == "nvidia"))
+
+    def test_singular_key_is_account_1_and_plural_appends(self):
+        cfg = {"route": "openrouter:openrouter/free",
+               "openrouter_key": "first", "openrouter_keys": "second,third"}
+        specs, _ = self.resolve(cfg)
+        self.assertEqual([s["api_key"] for s in specs], ["first", "second", "third"])
+        self.assertEqual([s["account"] for s in specs], [1, 2, 3])
+
+    def test_shared_api_key_not_appended_when_provider_keys_exist(self):
+        cfg = {"route": "openrouter:openrouter/free", "api_key": "shared",
+               "openrouter_keys": "k1,k2"}
+        specs, _ = self.resolve(cfg)
+        self.assertEqual([s["api_key"] for s in specs], ["k1", "k2"])
+
+    def test_legacy_single_provider_with_multiple_keys_expands(self):
+        cfg = {"provider": "openrouter", "model": "openai/gpt-4o-mini",
+               "openrouter_keys": "k1,k2"}
+        specs, notes = self.resolve(cfg)
+        self.assertEqual(len(specs), 2)
+        self.assertEqual([s["account"] for s in specs], [1, 2])
+        self.assertTrue(all(s["timeout"] == 60 for s in specs))
+        self.assertEqual(notes, [])
+
+    def test_env_plural_keys_expand_in_route(self):
+        cfg = {"route": "openrouter:openrouter/free"}
+        with unittest.mock.patch.dict(os.environ, {"OPENROUTER_API_KEYS": "e1,e2"}, clear=True):
+            specs, _ = chat.resolve_route(cfg)
+        self.assertEqual([s["api_key"] for s in specs], ["e1", "e2"])
+
+    # -- routed_stream circuit breaker ---------------------------------------
+    def test_429_skips_rest_of_same_account(self):
+        calls = []
+        behavior = {("m/one", 1): "429", ("m/one", 2): "429",
+                    ("m/two", 1): ["never"], ("m/two", 2): ["never"],
+                    ("meta/llama-3.3-70b-instruct", None): "429"}
+        specs, fake = self.account_specs(behavior, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            with self.assertRaises(chat.UsageError) as ctx:
+                list(chat.routed_stream(specs, lambda s: []))
+        # m/two attempts never happened: both accounts already proven capped
+        self.assertEqual(calls, [("m/one", 1), ("m/one", 2),
+                                 ("meta/llama-3.3-70b-instruct", None)])
+        msg = str(ctx.exception)
+        self.assertIn("account 1", msg)
+        self.assertIn("account 2", msg)
+        self.assertIn("skipped (same account already failed", msg)
+
+    def test_404_does_not_skip_account(self):
+        calls = []
+        behavior = {("m/one", 1): "404", ("m/one", 2): "404",
+                    ("m/two", 1): ["a", "b"], ("m/two", 2): ["never"],
+                    ("meta/llama-3.3-70b-instruct", None): ["never"]}
+        specs, fake = self.account_specs(behavior, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "ab")
+        self.assertEqual(calls, [("m/one", 1), ("m/one", 2), ("m/two", 1)])
+        self.assertTrue(specs[2].get("used"))
+
+    def test_unreachable_host_skips_provider_but_not_others(self):
+        calls = []
+        behavior = {("m/one", 1): "down", ("m/one", 2): ["never"],
+                    ("m/two", 1): ["never"], ("m/two", 2): ["never"],
+                    ("meta/llama-3.3-70b-instruct", None): ["ok"]}
+        specs, fake = self.account_specs(behavior, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "ok")
+        self.assertEqual(calls, [("m/one", 1), ("meta/llama-3.3-70b-instruct", None)])
+
+    def test_timeout_does_not_skip_provider(self):
+        calls = []
+        behavior = {("m/one", 1): "slow", ("m/one", 2): ["via acct2"],
+                    ("m/two", 1): ["never"], ("m/two", 2): ["never"],
+                    ("meta/llama-3.3-70b-instruct", None): ["never"]}
+        specs, fake = self.account_specs(behavior, calls)
+        with unittest.mock.patch.object(chat, "make_stream", fake):
+            out = "".join(chat.routed_stream(specs, lambda s: []))
+        self.assertEqual(out, "via acct2")
+        self.assertEqual(calls, [("m/one", 1), ("m/one", 2)])
+
+    def test_pipe_multi_account_fallback(self):
+        cfg = {"route": "openrouter:openrouter/free,openrouter:backup/model,demo",
+               "openrouter_keys": "dead-key,also-dead"}
+        out = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            rc = chat.run_pipe_mode({"mode": "pending", "content": "Q: hi\n"}, cfg, None, None, out)
+        events = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertEqual(rc, 0)
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("[demo mode", answer)
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")

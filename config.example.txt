@@ -19,7 +19,14 @@
 # ============================================================
 provider=free
 
-openrouter_key=PASTE_OPENROUTER_KEY_HERE
+# Multiple accounts per provider: <provider>_key= is account 1,
+# <provider>_keys=k2,k3 adds accounts 2, 3, ... (env equivalents:
+# OPENROUTER_API_KEY + OPENROUTER_API_KEYS, NVIDIA_API_KEY +
+# NVIDIA_API_KEYS). Each entry tries account 1, then 2, then 3 --
+# when one account hits its free daily cap the next account takes over
+# automatically. (OpenRouter's cap is PER ACCOUNT, so 3 accounts ~ 3x quota.)
+openrouter_key=PASTE_OPENROUTER_ACCOUNT1_KEY_HERE
+openrouter_keys=PASTE_ACCOUNT2_KEY_HERE,PASTE_ACCOUNT3_KEY_HERE
 nvidia_key=PASTE_NVIDIA_KEY_HERE
 
 # auto_free=true   # also discover today's OpenRouter :free models live

@@ -195,11 +195,28 @@ providers and duplicates are handled the same way. A single shared
 `api_key=` is only honoured for single-entry routes, so a key is
 never sent to the wrong provider.
 
+**Multiple accounts per provider:** `<provider>_key=` is account 1;
+add `<provider>_keys=k2,k3` (or the `<PROVIDER>_API_KEYS` env var) for
+accounts 2, 3, … Each route entry is tried against account 1, then 2,
+then 3. Because OpenRouter's free daily cap is *per account*, three
+accounts ≈ triple the daily free quota — when account 1 hits its cap
+(HTTP 429), a dead key (401/403) or a negative balance (402), the next
+account takes over automatically, and that account's remaining
+entries are skipped instead of burning more attempts. Errors label
+the account (`OpenRouter account 2 (…)`). Works for every provider
+(`nvidia_keys=`, `openai_keys=`, …) and in plain single-provider mode
+too (`provider=openrouter` + `openrouter_keys=…`, no `route=` needed).
+
 **Fallback policy (worst-case first):**
 - Failure *before* any output — model removed (404), rate-limited
   (429), bad key (401/403), timeout, connection dead, **empty
   response** — silently tries the next entry. Downstream provably
   never sees the failed attempt (whitespace-only output is held back).
+- **Account/provider circuit breaker:** an account-level failure
+  (401/402/403/429) skips that account's remaining entries at once; an
+  unreachable provider host (DNS/connection/TLS) skips its remaining
+  entries. A 404 (model gone) or a timeout does *not* trip it — those
+  are per-entry problems, so other accounts/models still get tried.
 - Failure *after* real content streamed (network dies mid-answer) —
   no retry (that would corrupt the partial answer); you get the
   partial text plus a `(error: …)` note.
@@ -269,12 +286,13 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-64 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+76 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
 routed-stream fallback semantics (pre-token retry, empty fall-through,
-mid-stream propagation, all-fail aggregation),
+mid-stream propagation, all-fail aggregation, multi-account key
+expansion and the account circuit breaker),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
 mode, and both SSE streaming parsers against a mocked HTTP layer.
 

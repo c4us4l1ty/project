@@ -121,6 +121,32 @@ $FreeRoute = @(
 $script:RouteSpecs = $null
 $script:RouteNotes = @()
 
+# All API keys for a provider, in account order (mirrors chat.py
+# provider_keys): <provider>_key= (account 1), <provider>_keys=a,b,c
+# (accounts 2..n), then env <ENV> and <ENV>S. Duplicates removed.
+function Get-ProviderKeys([string]$P, $D) {
+    $ks = @()
+    if ($cfg["${P}_key"]) { $ks += ([string]$cfg["${P}_key"]).Trim() }
+    if ($cfg["${P}_keys"]) {
+        foreach ($part in ([string]$cfg["${P}_keys"] -split ',')) {
+            $t = $part.Trim()
+            if ($t -and $ks -notcontains $t) { $ks += $t }
+        }
+    }
+    if ($D -and $D.Env) {
+        $sing = [Environment]::GetEnvironmentVariable($D.Env)
+        if ($sing -and $ks -notcontains $sing.Trim()) { $ks += $sing.Trim() }
+        $plural = [Environment]::GetEnvironmentVariable($D.Env + 'S')
+        if ($plural) {
+            foreach ($part in ($plural -split ',')) {
+                $t = $part.Trim()
+                if ($t -and $ks -notcontains $t) { $ks += $t }
+            }
+        }
+    }
+    return $ks
+}
+
 function Resolve-RouteSpecs {
     if ($null -ne $script:RouteSpecs) { return $script:RouteSpecs }
     $timeoutCfg = 300
@@ -137,7 +163,18 @@ function Resolve-RouteSpecs {
         $entries = $FreeRoute
     }
     if ($entries.Count -eq 0) {
-        $script:RouteSpecs = @(@{ Provider = $provider; Model = $model; Base = $baseUrl; ApiKey = $apiKey; Timeout = $timeoutCfg; EnvName = $spec.Env })
+        # Legacy single-provider mode: several keys for the provider
+        # expand to one spec per account, tried in order (like python).
+        $lkeys = @(Get-ProviderKeys $provider $spec)
+        if ($lkeys.Count -eq 0 -and $apiKey) { $lkeys = @($apiKey) }
+        if ($lkeys.Count -eq 0) { $lkeys = @('') }
+        $lto = if ($lkeys.Count -gt 1 -and -not $cfg['timeout']) { 60 } else { $timeoutCfg }
+        $lspecs = @()
+        for ($i = 0; $i -lt $lkeys.Count; $i++) {
+            $acct = if ($lkeys.Count -gt 1) { $i + 1 } else { 0 }
+            $lspecs += @{ Provider = $provider; Model = $model; Base = $baseUrl; ApiKey = $lkeys[$i]; Timeout = $lto; EnvName = $spec.Env; Account = $acct }
+        }
+        $script:RouteSpecs = $lspecs
         return $script:RouteSpecs
     }
     $expanded = @()
@@ -155,17 +192,19 @@ function Resolve-RouteSpecs {
         switch ($p) { 'chatgpt' { $p = 'openai' } 'claude' { $p = 'anthropic' } 'nim' { $p = 'nvidia' } }
         if (-not $defaults.ContainsKey($p)) { $script:RouteNotes += "route: unknown provider '$($e.P)' skipped"; continue }
         $d = $defaults[$p]
-        $key = ''
-        if ($cfg["${p}_key"]) { $key = [string]$cfg["${p}_key"] }
-        elseif ($uniq.Count -eq 1 -and $cfg['api_key']) { $key = [string]$cfg['api_key'] }
-        if (-not $key -and $d.Env) { $key = [Environment]::GetEnvironmentVariable($d.Env) }
+        $keys = @(Get-ProviderKeys $p $d)
+        if ($keys.Count -eq 0 -and $uniq.Count -eq 1 -and $cfg['api_key']) { $keys = @([string]$cfg['api_key']) }
         $mdl = if ($e.M) { $e.M } elseif ($uniq.Count -eq 1 -and $cfg['model']) { [string]$cfg['model'] } else { $d.Model }
-        if ($p -notin @('demo', 'ollama') -and -not $key) {
-            $script:RouteNotes += "route: ${p}:$mdl skipped (no API key; set ${p}_key=... in config.txt or $($d.Env))"
+        if ($p -notin @('demo', 'ollama') -and $keys.Count -eq 0) {
+            $script:RouteNotes += "route: ${p}:$mdl skipped (no API key; set ${p}_key=/ ${p}_keys=... in config.txt or $($d.Env))"
             continue
         }
-        $to = if ($uniq.Count -gt 1 -and -not $cfg['timeout']) { 60 } else { $timeoutCfg }
-        $resolved += @{ Provider = $p; Model = $mdl; Base = $d.Base; ApiKey = $key; Timeout = $to; EnvName = $d.Env }
+        if ($keys.Count -eq 0) { $keys = @('') }
+        $to = if (($uniq.Count -gt 1 -or $keys.Count -gt 1) -and -not $cfg['timeout']) { 60 } else { $timeoutCfg }
+        for ($i = 0; $i -lt $keys.Count; $i++) {
+            $acct = if ($keys.Count -gt 1) { $i + 1 } else { 0 }
+            $resolved += @{ Provider = $p; Model = $mdl; Base = $d.Base; ApiKey = $keys[$i]; Timeout = $to; EnvName = $d.Env; Account = $acct }
+        }
     }
     if ($resolved.Count -eq 0) {
         throw ("route: no usable provider/model entries.`n" + (($script:RouteNotes | ForEach-Object { "  - $_" }) -join "`n"))
@@ -181,7 +220,7 @@ function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOver
         $last = $Messages[-1].content
         return "[demo mode - no API was called]`nYou asked: $last`n`nThis is a pretend answer so you can test the whole loop offline. To get real answers, copy config.example.txt to config.txt in this folder, paste your API key there, set provider=, save, and run again."
     }
-    if (-not $apiKey) { throw "No API key found for $provider ($model). Set $($Spec.EnvName) or ${provider}_key=... in config.txt (see config.example.txt)." }
+    if (-not $apiKey) { throw "No API key found for $provider ($model). Set $($Spec.EnvName) or ${provider}_key=/ ${provider}_keys=... in config.txt (see config.example.txt)." }
     if ($provider -eq 'anthropic') {
         $msgs = foreach ($m in $Messages) { @{ role = $m.role; content = $m.content } }
         $body = @{ model = $model; max_tokens = 1024; system = $effectiveSystem; messages = @($msgs) } | ConvertTo-Json -Depth 10
@@ -199,7 +238,9 @@ function Invoke-Endpoint([hashtable]$Spec, [object[]]$Messages, [string]$SysOver
 # Routed entry point (same name/signature as before): tries each spec in
 # the route in order; empty/failed responses fall through to the next.
 # Single-spec configs behave exactly as before. Non-streaming, so a
-# failed attempt never leaves partial output behind.
+# failed attempt never leaves partial output behind. Account-wide
+# failures (401/402/403/429) skip that account's remaining entries;
+# unreachable hosts skip the provider (mirrors chat.py).
 function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
     $specs = @(Resolve-RouteSpecs)
     if (-not $Pipe) {
@@ -208,13 +249,29 @@ function Invoke-Chat([object[]]$Messages, [string]$SysOverride) {
     }
     if ($specs.Count -eq 1) { return Invoke-Endpoint $specs[0] $Messages $SysOverride }
     $failures = @($script:RouteNotes | ForEach-Object { "skipped: $_" })
+    $deadAccounts = @{}
+    $deadProviders = @{}
     foreach ($s in $specs) {
+        $who = $s.Provider
+        if ($s.Account) { $who = "$($s.Provider) account $($s.Account)" }
+        $acctId = "$($s.Provider)|$($s.ApiKey)"
+        if ($deadProviders.ContainsKey($s.Provider)) {
+            $failures += "${who} ($($s.Model)): skipped (provider unreachable: $($deadProviders[$s.Provider]))"
+            continue
+        }
+        if ($deadAccounts.ContainsKey($acctId)) {
+            $failures += "${who} ($($s.Model)): skipped (same account already failed: $($deadAccounts[$acctId]))"
+            continue
+        }
         try {
             $ans = Invoke-Endpoint $s $Messages $SysOverride
             if ($ans -and ([string]$ans).Trim()) { return $ans }
-            $failures += "$($s.Provider) ($($s.Model)): empty response"
+            $failures += "${who} ($($s.Model)): empty response"
         } catch {
-            $failures += "$($s.Provider) ($($s.Model)): $($_.Exception.Message)"
+            $emsg = $_.Exception.Message
+            if ($emsg -match '\b(401|402|403|429)\b') { $deadAccounts[$acctId] = $emsg }
+            elseif ($emsg -match 'could not be resolved|Unable to connect') { $deadProviders[$s.Provider] = $emsg }
+            $failures += "${who} ($($s.Model)): $emsg"
         }
     }
     throw "All route entries failed:`n" + (($failures | ForEach-Object { "  - $_" }) -join "`n")
