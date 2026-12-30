@@ -43,7 +43,7 @@ function Install-ExtensionInto([string]$ExtensionsDir) {
 
 # --- PyCharm helpers (XML merge into the JetBrains user config; no admin) -
 function Substituted-Template([string]$TemplatePath) {
-    $raw = Get-Content -LiteralPath $TemplatePath -Raw
+    $raw = Get-Content -LiteralPath $TemplatePath -Raw -Encoding UTF8
     $raw = $raw.Replace('__PENDRIVE_CHAT_PY__', [System.Security.SecurityElement]::Escape((Join-Path $Root 'chat.py')))
     $raw = $raw.Replace('__PROGRAM__', 'py')
     $raw = $raw.Replace('__ARGS_PREFIX__', '-3 ')
@@ -65,7 +65,7 @@ function Merge-XmlItems {
     try { $tplDoc = [xml](Substituted-Template $TemplatePath) }
     catch { Write-Host "  WARN could not parse template $TemplatePath -- skipped"; return $false }
     if (Test-Path $TargetPath) {
-        try { $doc = [xml](Get-Content -LiteralPath $TargetPath -Raw) }
+        try { $doc = [xml](Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8) }
         catch { Write-Host "  WARN existing file unparseable, left untouched: $TargetPath (see README manual steps)"; return $false }
     } else {
         $doc = [xml]$Skeleton
@@ -112,7 +112,7 @@ if (Test-Path $zedDir) {
     $tasks = @()
     if (Test-Path $tasksPath) {
         try {
-            $parsed = Get-Content -LiteralPath $tasksPath -Raw | ConvertFrom-Json
+            $parsed = Get-Content -LiteralPath $tasksPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($parsed) { $tasks = @($parsed) }
         } catch { $tasks = @() }
     }

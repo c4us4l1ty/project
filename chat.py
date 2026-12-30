@@ -137,7 +137,11 @@ def parse_config_text(text):
         key = key.strip().lower()
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
+            value = value[1:-1]  # quoted: keep everything inside verbatim
+        else:
+            hash_idx = value.find(" #")  # unquoted: strip trailing inline comment
+            if hash_idx != -1:
+                value = value[:hash_idx].rstrip()
         cfg[key] = value
     return cfg
 
@@ -298,6 +302,8 @@ def build_messages(turns, spec, extra_user_text=None):
         history.append({"role": "user", "text": extra_user_text})
     if spec["max_turns"] and len(history) > spec["max_turns"]:
         history = history[-spec["max_turns"]:]
+    while history and history[0]["role"] == "assistant":
+        history = history[1:]  # chat APIs require the first message to be a user turn
     messages = []
     for turn in history:
         if messages and messages[-1]["role"] == turn["role"]:
@@ -441,6 +447,8 @@ def build_complete_messages(spec, request):
     instruction = (request.get("instruction") or "Complete the code.").strip()
     before = (request.get("codeBefore") or "")[-8000:]
     selection = request.get("selection") or ""
+    if len(selection) > 12000:  # keep both ends of a huge selection
+        selection = selection[:6000] + "\n# ... [selection truncated] ...\n" + selection[-6000:]
     after = (request.get("codeAfter") or "")[:4000]
     filename = request.get("fileName") or ""
     parts = []
@@ -468,17 +476,24 @@ def strip_code_fences(chunks):
     """
     iterator = iter(chunks)
     buffer = ""
-    exhausted = False
-    while "\n" not in buffer:
-        try:
-            buffer += next(iterator)
-        except StopIteration:
-            exhausted = True
-            break
-    if not exhausted:
-        first_line, _, rest = buffer.partition("\n")
-        if first_line.strip().startswith("```"):
-            buffer = rest
+    # Phase 1: gather until the first non-blank content can be classified
+    # (leading blank lines must not hide a fence; a possible fence needs
+    # its full first line before we decide).
+    for chunk in iterator:
+        buffer += chunk
+        stripped = buffer.lstrip()
+        if not stripped:
+            continue  # only whitespace so far; keep gathering
+        if stripped.startswith("```") or not stripped.strip("`"):
+            if "\n" in stripped:
+                break
+            continue
+        break  # definitely not a fence
+    buffer = buffer.lstrip()
+    if buffer.startswith("```"):
+        nl = buffer.find("\n")
+        buffer = buffer[nl + 1:] if nl >= 0 else ""
+    # (any leading blank lines are dropped; harmless for code completion)
     tail = buffer
     for chunk in iterator:
         tail += chunk
@@ -516,7 +531,7 @@ def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
                 raise UsageError("text/question is empty")
             turns = parse_turns(request.get("content") or "")
             messages = build_messages(turns, spec, extra_user_text=question)
-            stream = make_stream(spec, messages)
+            stream = neutralize_stream(make_stream(spec, messages))
         elif mode == "pending":
             turns = parse_turns(request.get("content") or "")
             if pending_question(turns) is None:
@@ -525,7 +540,7 @@ def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
                     "Add a line like 'Q: your question' first (in code files: '# Q: ...')."
                 )
             messages = build_messages(turns, spec)
-            stream = make_stream(spec, messages)
+            stream = neutralize_stream(make_stream(spec, messages))
         else:
             raise UsageError(f"Unknown pipe mode {mode!r}")
         for chunk in stream:
@@ -559,6 +574,30 @@ def separator(content, nl):
     if content.endswith(nl):
         return nl
     return nl + nl
+
+
+def _zwsp_guard(line):
+    """Prefix a marker-looking line with U+200B (zero-width space) so it
+    stays visible text but is no longer parsed as a Q:/A: marker. This
+    stops model answers (or pasted selections) that contain lines like
+    'Q: ...' from corrupting the conversation history on re-parse."""
+    return ("\u200b" + line) if MARKER_RE.match(line) else line
+
+
+def neutralize_marker_lines(text):
+    return "\n".join(_zwsp_guard(line) for line in text.split("\n"))
+
+
+def neutralize_stream(chunks):
+    """Line-buffered version of neutralize_marker_lines for streams."""
+    buffer = ""
+    for chunk in chunks:
+        buffer += chunk
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield _zwsp_guard(line) + "\n" if line else "\n"
+    if buffer:
+        yield _zwsp_guard(buffer)
 
 
 def prefix_stream(chunks, comment_prefix):
@@ -595,7 +634,7 @@ def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
         fh.flush()
         got_any = False
         try:
-            for chunk in prefix_stream(chunk_factory(), comment_prefix):
+            for chunk in prefix_stream(neutralize_stream(chunk_factory()), comment_prefix):
                 fh.write(chunk)
                 fh.flush()
                 got_any = True
@@ -669,20 +708,28 @@ def main(argv=None):
         if args.file:
             content = ""
             if os.path.isfile(args.file):
-                with open(args.file, encoding="utf-8-sig") as fh:
-                    content = fh.read()
+                try:
+                    with open(args.file, encoding="utf-8-sig") as fh:
+                        content = fh.read()
+                except (OSError, UnicodeDecodeError) as e:
+                    print(f"error: cannot read {args.file}: {e}", file=sys.stderr)
+                    return 1
             nl = detect_newline(content)
             turns = parse_turns(content)
-            messages = build_messages(turns, spec, extra_user_text=args.text.strip())
+            qtext = neutralize_marker_lines(args.text.strip())
+            messages = build_messages(turns, spec, extra_user_text=qtext)
             cp = comment_prefix_for(args.file, turns)
             head = (
                 separator(content, nl)
-                + f"{cp}Q: {args.text.strip()}{nl}{nl}{cp}A: "
+                + f"{cp}Q: {qtext}{nl}{nl}{cp}A: "
             )
             try:
                 answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
             except UsageError as e:
                 print(f"error: {e}", file=sys.stderr)
+                return 1
+            except OSError as e:
+                print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
                 return 1
             print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
             return 0
@@ -704,8 +751,12 @@ def main(argv=None):
     if not os.path.isfile(args.file):
         print(f"error: file not found: {args.file}", file=sys.stderr)
         return 1
-    with open(args.file, encoding="utf-8-sig") as fh:
-        content = fh.read()
+    try:
+        with open(args.file, encoding="utf-8-sig") as fh:
+            content = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"error: cannot read {args.file}: {e}", file=sys.stderr)
+        return 1
     nl = detect_newline(content)
     turns = parse_turns(content)
     pending = pending_turn(turns)
@@ -732,6 +783,9 @@ def main(argv=None):
         answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
         return 1
     print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
     return 0

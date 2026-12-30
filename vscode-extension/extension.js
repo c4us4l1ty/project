@@ -251,8 +251,17 @@ function runOne(backend, configPath, request, onDelta) {
       await chain.catch(() => {});
       if (sawError) {
         reject(sawError);
-      } else if (emitted || code === 0) {
+      } else if (code === 0) {
         resolve();
+      } else if (emitted) {
+        // Partial answer arrived, then the stream died: surface an error
+        // (streamReplaceRange appends it to the partial text) instead of
+        // silently treating the truncated answer as complete.
+        const err = new Error(
+          `stream interrupted (exit code ${code})` + (stderr.trim() ? ": " + stderr.trim().slice(0, 200) : "")
+        );
+        err.emitted = true;
+        reject(err);
       } else if (/can't open file|No such file|not found/i.test(stderr)) {
         const err = new Error(
           "Pendrive script not found at the installed path. Is the pendrive inserted " +
@@ -297,6 +306,8 @@ async function streamReplaceRange(editor, range, formatFn, run) {
     if (ok) {
       shown = formatted;
       end = editor.document.positionAt(editor.document.offsetAt(start) + formatted.length);
+    } else {
+      throw new Error("editor edit failed (document changed or closed while streaming)");
     }
   }
 
@@ -335,9 +346,19 @@ async function askInEditor(editor, question) {
   }
   const prefix = isTextMode ? prefixForLanguage(doc.languageId) : pending.prefix;
   const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-  const headInsert = isTextMode
-    ? separatorFor(fullText, eol) + `${prefix}Q: ${question}${eol}${eol}${prefix}A: `
-    : separatorFor(fullText, eol) + `${prefix}A: `;
+  let headInsert;
+  if (isTextMode) {
+    // A selected text containing lines like "A: ..." must not corrupt the
+    // file's Q:/A: structure when inserted as a question (zero-width guard,
+    // same technique as chat.py's neutralize_marker_lines).
+    const safeQ = question
+      .split("\n")
+      .map((l) => (MARKER_RE.test(l) ? "\u200b" + l : l))
+      .join("\n");
+    headInsert = separatorFor(fullText, eol) + `${prefix}Q: ${safeQ}${eol}${eol}${prefix}A: `;
+  } else {
+    headInsert = separatorFor(fullText, eol) + `${prefix}A: `;
+  }
   const eofPos = doc.positionAt(fullText.length);
 
   inflight.add(key);
@@ -494,8 +515,15 @@ function activate(context) {
       if (!cfg.get("askOnSave", true)) return;
       if (doc.uri.scheme !== "file") return;
       if (inflight.has(doc.uri.toString())) return;
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document !== doc) return;
+      // Ask in whichever visible editor shows this document (it may not be
+      // the active one, e.g. after auto-save on focus change).
+      const visible = vscode.window.visibleTextEditors || [];
+      const editor =
+        visible.find((e) => e.document === doc) ||
+        (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document === doc
+          ? vscode.window.activeTextEditor
+          : null);
+      if (!editor) return;
       if (!pendingTurn(doc.getText())) return;
       await askInEditor(editor);
     })

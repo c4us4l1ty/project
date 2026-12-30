@@ -5,6 +5,7 @@
 # Re-run whenever the pendrive path/drive changes.
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+: "${HOME:?HOME is not set -- refusing to install into an unknown profile}"
 echo "Pendrive AI installer -- source: $ROOT"
 
 install_into() {
@@ -44,9 +45,14 @@ if os.path.exists(path):
     try:
         with open(path, encoding="utf-8-sig") as fh:
             loaded = json.load(fh)
-        tasks = [t for t in loaded if not str(t.get("label", "")).startswith("Pendrive AI")]
+        if not isinstance(loaded, list):
+            raise ValueError("tasks.json is not a JSON array")
+        tasks = [t for t in loaded
+                 if not (isinstance(t, dict) and str(t.get("label", "")).startswith("Pendrive AI"))]
     except Exception:
-        tasks = []
+        # Never overwrite a user file we cannot parse -- that would lose their tasks.
+        print("  WARN existing Zed tasks.json could not be parsed -- left untouched (manual setup in README)")
+        raise SystemExit(0)
 start = os.path.join(root, "start.sh")
 tasks.append({"label": "Pendrive AI: Ask (answer last Q in this file)",
               "command": f'sh "{start}" "$ZED_FILE"',

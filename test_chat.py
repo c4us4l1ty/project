@@ -226,6 +226,73 @@ class TestCommentAwareCli(unittest.TestCase):
         self.assertEqual([t.get("prefix") for t in turns], ["# ", "// ", ""])
 
 
+class TestBugHuntFixes(unittest.TestCase):
+    """Regression tests from the pre-merge bug hunt."""
+
+    def test_leading_assistant_turns_dropped(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        turns = [{"role": "assistant", "text": "stale"}, {"role": "user", "text": "hi"}]
+        msgs = chat.build_messages(turns, spec)
+        self.assertEqual([m["role"] for m in msgs], ["user"])
+        self.assertEqual(msgs[0]["content"], "hi")
+
+    def test_inline_comment_stripped_from_unquoted_config_value(self):
+        cfg = chat.parse_config_text('api_key=sk-123 # mine\nmodel="gpt # x"\n')
+        self.assertEqual(cfg["api_key"], "sk-123")
+        self.assertEqual(cfg["model"], "gpt # x")  # quoted: verbatim
+
+    def test_complete_selection_truncated_at_both_ends(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        sel = "a" * 9000 + "b" * 9000
+        body = chat.build_complete_messages(spec, {"selection": sel})[0]["content"]
+        self.assertIn("[selection truncated]", body)
+        self.assertLess(len(body), len(sel))
+        self.assertIn("a" * 100, body)
+        self.assertIn("b" * 100, body)
+
+    def test_strip_fences_with_leading_blank_lines(self):
+        self.assertEqual("".join(chat.strip_code_fences(iter(["\n\n```python\nx=1\n```"]))), "x=1\n")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["\n", "\n``", "`python\nx=1"]))), "x=1")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["```"]))), "")
+
+    def test_neutralize_marker_lines(self):
+        out = chat.neutralize_marker_lines("Q: fake\nA: also fake\nnormal\n  Q: indented")
+        self.assertIn("\u200bQ: fake", out)
+        self.assertIn("\u200bA: also fake", out)
+        self.assertIn("\nnormal\n", out)
+        self.assertIn("\u200b  Q: indented", out)
+        # and the neutralized text no longer parses as markers
+        self.assertEqual(chat.parse_turns(out), [])
+
+    def test_answer_with_marker_lines_does_not_corrupt_history(self):
+        fake_stream = lambda spec, msgs: iter(["Q: not a real question\n", "A: not a real answer\n", "done\n"])
+        with unittest.mock.patch.object(chat, "stream_demo", fake_stream):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "chat.txt")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("Q: real question\n")
+                rc = chat.main(["--demo", path])
+                with open(path, encoding="utf-8") as fh:
+                    content = fh.read()
+        self.assertEqual(rc, 0)
+        turns = chat.parse_turns(content)
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant"])
+        self.assertIn("\u200bQ: not a real question", turns[1]["text"])
+
+    def test_directory_as_file_is_friendly_error_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = chat.main(["--demo", tmp])
+        self.assertEqual(rc, 1)
+
+    def test_binary_file_is_friendly_error_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bin.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"\xff\xfe\x00\x01binary")
+            rc = chat.main(["--demo", path])
+        self.assertEqual(rc, 1)
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")

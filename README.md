@@ -140,6 +140,21 @@ restart PyCharm once afterwards.
 - **Terminal-only Mode B** appends answers itself via `chat.py chat.txt`
   (see header of `chat.txt`).
 
+## File format rules
+
+- A turn starts at a line beginning `Q:` (or `Question:`/`You:`/`User:`)
+  or `A:` (or `Answer:`/`Assistant:`), optionally behind a comment token
+  (`# Q:` in Python, `// Q:` in JS). Everything until the next marker
+  belongs to that turn — multi-paragraph questions are fine.
+- Lines before the first marker are a preamble and are ignored.
+- After each answer a fresh `Q: ` scaffold is left ready. In code files
+  the answer is appended at the end of the file, as comment lines.
+- Lines inside answers/questions that merely *look* like markers
+  (`Q: …`) get an invisible zero-width-space guard, so quoted examples
+  in an answer can't corrupt the conversation structure.
+- Errors (bad key, no internet, interrupted stream) are written into
+  the file as `(error: …)` so you see them where you work.
+
 ## Providers
 
 Set `provider=`, `api_key=`, `model=` in `config.txt`
@@ -209,7 +224,7 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-36 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+44 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher

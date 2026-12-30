@@ -178,6 +178,7 @@ if (-not $File -and -not $Text) { throw "Usage: chat.ps1 [-Text QUESTION] chat.t
 
 $content = ''
 if ($File -and (Test-Path -LiteralPath $File)) { $content = Get-Content -LiteralPath $File -Raw -Encoding UTF8 }
+if ($null -eq $content) { $content = '' }  # Get-Content -Raw returns $null for empty files on PS 5.1
 $nl = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
 $turns = @(Get-Turns $content)
 

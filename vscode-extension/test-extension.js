@@ -125,6 +125,7 @@ const fakeVscode = {
   },
   window: {
     activeTextEditor: null,
+    visibleTextEditors: [],
     createStatusBarItem: () => ({ show() {}, dispose() {} }),
     showInformationMessage: (msg) => infos.push(String(msg)),
     showErrorMessage: (msg) => errors.push(String(msg)),
@@ -298,7 +299,64 @@ async function main() {
     console.log("PASS  7 askOnSave=false disables save hook");
   }
 
-  assert.deepStrictEqual(errors, [], "no error messages shown: " + errors.join(" | "));
+  // 8) On-save works for a document visible in a split but NOT active
+  {
+    settings.askOnSave = true;
+    const other = makeEditor("# Q: untouched\n", { languageId: "python", fileName: "h/other.py" });
+    const targetDoc = new FakeDocument("# Q: visible doc\n", { languageId: "python", fileName: "h/target.py" });
+    const targetEditor = new FakeEditor(targetDoc);
+    fakeVscode.window.visibleTextEditors = [other.editor, targetEditor];
+    await saveHandler(targetDoc);
+    await waitFor(() => targetDoc.getText().includes("# A: [demo mode"), "visible-doc answer on save");
+    assert.strictEqual(other.doc.getText(), "# Q: untouched\n", "active doc untouched");
+    fakeVscode.window.visibleTextEditors = [];
+    console.log("PASS  8 on-save asks in visible-but-not-active editor");
+  }
+
+  // 9) Selected text with marker-like lines is neutralized when inserted as a question
+  {
+    const text = "pre\nA: fake answer\npost\n";
+    const { doc, editor } = makeEditor(text, { languageId: "markdown", fileName: "i/notes.md" });
+    const s = text.indexOf("A: fake");
+    select(doc, editor, s, s + "A: fake answer".length);
+    await cmds["pendriveAI.askSelection"]();
+    await waitFor(() => doc.getText().includes("A: [demo mode"), "selection answer streamed");
+    assert.ok(doc.getText().includes("Q: \u200bA: fake answer"), "question inserted with zero-width guard");
+    console.log("PASS  9 marker-like selection lines neutralized");
+  }
+
+  // 10) Backend dies mid-stream -> partial answer kept, error appended + shown
+  {
+    const fakeScript = path.join(tmpDemo, "fake_chat.py");
+    fs.writeFileSync(
+      fakeScript,
+      [
+        "import sys, json",
+        "sys.stdin.read()",
+        "print(json.dumps({'type':'delta','text':'partial '}))",
+        "print(json.dumps({'type':'delta','text':'answer'}))",
+        "sys.stdout.flush()",
+        "sys.exit(3)",
+        "",
+      ].join("\n")
+    );
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    ptr.chatScript = fakeScript;
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    errors.length = 0;
+    const { doc } = makeEditor("Q: hello?\n", { languageId: "markdown", fileName: "j/chat.md" });
+    await cmds["pendriveAI.ask"]();
+    await waitFor(() => doc.getText().includes("(error: stream interrupted"), "error appended after partial");
+    assert.ok(doc.getText().includes("partial answer"), "partial answer kept: " + JSON.stringify(doc.getText()));
+    assert.ok(errors.some((m) => m.includes("stream interrupted")), "error surfaced: " + errors.join(" | "));
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  10 mid-stream backend death keeps partial + appends error");
+  }
+
+  // The only error ever shown across all scenarios is scenario 10's.
+  assert.strictEqual(errors.length, 1, "unexpected error messages: " + errors.join(" | "));
+  assert.ok(errors[0].includes("stream interrupted"));
   console.log("\nALL EXTENSION SCENARIOS PASS");
 }
 
