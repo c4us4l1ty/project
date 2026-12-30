@@ -85,6 +85,16 @@ type `Q: …`, save, answer appears. (Same PC daily? You may *optionally*
 drop a shortcut to `watch.bat` in your Startup folder yourself — visible
 and removable; the watcher itself never hides or installs anything.)
 
+**Want zero clicks after a one-time setup? (Windows)** Run
+`install-autostart.bat` once per PC (no admin). It creates a plainly-named
+Startup shortcut plus a tiny helper that waits for the pendrive — found by
+`chat.py` + `config.txt` at the same folder path on *any* drive letter —
+and starts the watcher minimized; after that, plugging in is all you do.
+Undo with `install-autostart.bat -Remove` or by deleting the shortcut
+(`Win+R` → `shell:startup`). This is the maximum automation Windows
+allows: setup is one-time, yours, visible and removable — nothing can
+run from a plug-in on a PC that has never been set up.
+
 ### Mode B — Workspace mode (no install at all) — the original trick
 
 Open the *pendrive folder itself* as the project in VSCode/Zed, edit
