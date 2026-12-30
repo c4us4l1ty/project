@@ -829,6 +829,30 @@ class TestWatchMode(unittest.TestCase):
                 self.assertEqual(fh.read(), "fresh line\n")
 
 
+    def test_stale_stop_file_cleared_by_new_lock_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_path = os.path.join(tmp, ".watch-stop")
+            lock = os.path.join(tmp, ".watch.lock")
+            with open(stop_path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            logs = []
+            rc = chat.run_watch({}, self.demo_stream_for(), [tmp], interval=0.05,
+                                max_ticks=1, stop_file=stop_path, lock_file=lock,
+                                log=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(stop_path))
+            self.assertFalse(any("stopped" in m for m in logs))
+
+    def test_whitespace_only_answer_marked_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("Q: hi\n")
+            chat.answer_into_file(path, "\nA: ", lambda: iter(["  \n "]), "\n", "")
+            with open(path, encoding="utf-8") as fh:
+                self.assertIn("(empty response from the model)", fh.read())
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")

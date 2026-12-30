@@ -8,7 +8,7 @@
   Nothing is installed anywhere; this runs straight from the pendrive.
   Works in every editor (even Notepad) because it only looks at files
   on disk. A changed file is acted on only after it has been stable for
-  ~1 second. Close the window / Ctrl+C to stop.
+  ~1 second. Close the window / Ctrl+C / stop-watch.bat to stop.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\watch.ps1
@@ -66,6 +66,28 @@ function Get-WatchFiles {
     }
 }
 
+# Single-instance lock (same .watch.lock protocol as chat.py --watch:
+# a second watcher racing the first would append duplicate answers).
+$lockPath = Join-Path $ScriptDir '.watch.lock'
+$stopPath = Join-Path $ScriptDir '.watch-stop'
+$lockOwned = $false
+if (Test-Path -LiteralPath $lockPath) {
+    $lockAge = ((Get-Date) - (Get-Item -LiteralPath $lockPath).LastWriteTime).TotalSeconds
+    if ($lockAge -lt 30) {
+        Write-Host "Another Pendrive AI watcher is already running; not starting a second one."
+        exit 1
+    }
+}
+try {
+    Set-Content -LiteralPath $lockPath -Value $PID -Encoding ASCII
+    $lockOwned = $true
+} catch {
+    Write-Host "watch: cannot write lock file; continuing without single-instance lock."
+}
+if ($lockOwned -and (Test-Path -LiteralPath $stopPath)) {
+    Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+}
+
 $seen = @{}
 foreach ($f in @(Get-WatchFiles)) { $seen[$f.FullName] = "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)" }
 Write-Host "Pendrive AI watcher running (zero-install, PowerShell). Watching:"
@@ -73,6 +95,15 @@ foreach ($r in $rootList) { Write-Host "  $r" }
 Write-Host "Type 'Q: ...' (in code: '# Q: ...') in any file there and save. Ctrl+C to stop."
 $settling = @{}
 while ($true) {
+    if (Test-Path -LiteralPath $stopPath) {
+        Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue
+        if ($lockOwned) { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }
+        Write-Host "Watcher stopped (stop file)."
+        break
+    }
+    if ($lockOwned) {
+        try { (Get-Item -LiteralPath $lockPath).LastWriteTime = Get-Date } catch {}
+    }
     $current = @{}
     foreach ($f in @(Get-WatchFiles)) {
         $current[$f.FullName] = $true

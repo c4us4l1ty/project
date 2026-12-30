@@ -977,11 +977,18 @@ def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
         fh.write(head)
         fh.flush()
         got_any = False
+
+        def tracked():
+            nonlocal got_any
+            for piece in neutralize_stream(chunk_factory()):
+                if piece.strip():  # whitespace-only replies don't count as answers
+                    got_any = True
+                yield piece
+
         try:
-            for chunk in prefix_stream(neutralize_stream(chunk_factory()), comment_prefix):
+            for chunk in prefix_stream(tracked(), comment_prefix):
                 fh.write(chunk)
                 fh.flush()
-                got_any = True
             if not got_any:
                 fh.write("(empty response from the model)")
         except UsageError as e:
@@ -1168,6 +1175,11 @@ def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
         lock_owned = _acquire_watch_lock(lock_file, log, max(15.0, interval * 5))
         if not lock_owned:
             return 1
+        if stop_file:
+            try:
+                os.remove(stop_file)  # stale stop signal from a previous, dead watcher
+            except OSError:
+                pass
     seen = {}
     for path, sig in _iter_watch_file_sigs(roots):
         seen[path] = sig
