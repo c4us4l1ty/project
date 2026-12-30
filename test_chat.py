@@ -5,6 +5,7 @@
 import io
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
@@ -851,6 +852,49 @@ class TestWatchMode(unittest.TestCase):
             chat.answer_into_file(path, "\nA: ", lambda: iter(["  \n "]), "\n", "")
             with open(path, encoding="utf-8") as fh:
                 self.assertIn("(empty response from the model)", fh.read())
+
+
+@unittest.skipUnless(shutil.which("sh"), "needs sh")
+class TestLinuxAutostart(unittest.TestCase):
+    """install-autostart.sh: XDG files + helper stick discovery."""
+
+    def test_installer_helper_discovery_and_remove(self):
+        import subprocess
+        repo = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(home)
+            pend = os.path.join(tmp, "media", "testuser", "USB", "PendriveAI")
+            os.makedirs(pend)
+            marker = os.path.join(tmp, "launched")
+            for name in ("chat.py", "config.txt"):
+                with open(os.path.join(pend, name), "w", encoding="utf-8") as fh:
+                    fh.write("")
+            with open(os.path.join(pend, "watch-quiet.sh"), "w", encoding="utf-8") as fh:
+                fh.write(f'#!/bin/sh\ntouch "{marker}"\n')
+            shutil.copy(os.path.join(repo, "install-autostart.sh"), pend)
+            env = dict(os.environ, HOME=home, USER="testuser")
+            env.pop("XDG_CONFIG_HOME", None)
+            script = os.path.join(pend, "install-autostart.sh")
+            r = subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            auto = os.path.join(home, ".config", "autostart")
+            desktop = os.path.join(auto, "pendrive-ai-watcher.desktop")
+            helper = os.path.join(auto, "pendrive-ai-watch-loop.sh")
+            rel = os.path.join(auto, "pendrive-ai-watch-loop.rel")
+            for path in (desktop, helper, rel):
+                self.assertTrue(os.path.isfile(path), path)
+            with open(rel, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "/PendriveAI/")
+            bases = os.path.join(tmp, "media", "testuser")
+            env2 = dict(env, PENDRIVE_AI_MOUNT_BASES=bases)
+            r = subprocess.run(["sh", helper], env=env2, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(os.path.isfile(marker))  # helper found the stick + launched watcher
+            r = subprocess.run(["sh", script, "-Remove"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for path in (desktop, helper, rel):
+                self.assertFalse(os.path.exists(path), path)
 
 
 class TestCommentMarkers(unittest.TestCase):
