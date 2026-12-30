@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pendrive AI external tools for PyCharm (right-click editor,
+     External Tools submenu). Installer merges these tool entries into
+     the PyCharm config tools/External Tools.xml, replacing tokens.
+     synchronizeAfterRun makes the IDE reload the file after chat.py
+     edits it. -->
+<toolSet>
+  <tool name="Pendrive AI: Ask" description="Answer an unanswered Q: in the current file" showInMainMenu="true" showInEditor="true" showInProject="false" showInSearchPopup="false" disabled="false" useConsole="false" synchronizeAfterRun="true">
+    <exec>
+      <option name="COMMAND" value="__PROGRAM__" />
+      <option name="PARAMETERS" value="__ARGS_PREFIX__&quot;__PENDRIVE_CHAT_PY__&quot; --if-pending &quot;$FilePath$&quot;" />
+      <option name="WORKING_DIRECTORY" value="" />
+    </exec>
+  </tool>
+  <tool name="Pendrive AI: Ask About Selection" description="Ask AI about the selected text; Q/A is appended to the file" showInMainMenu="true" showInEditor="true" showInProject="false" showInSearchPopup="false" disabled="false" useConsole="false" synchronizeAfterRun="true">
+    <exec>
+      <option name="COMMAND" value="__PROGRAM__" />
+      <option name="PARAMETERS" value="__ARGS_PREFIX__&quot;__PENDRIVE_CHAT_PY__&quot; --text &quot;$SelectedText$&quot; &quot;$FilePath$&quot;" />
+      <option name="WORKING_DIRECTORY" value="$FileDir$" />
+    </exec>
+  </tool>
+</toolSet>

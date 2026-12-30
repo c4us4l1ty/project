@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+"""
+Pendrive AI Chat -- chat with an AI inside a plain text file.
+
+Type a question after "Q:" in any .txt file, run this script on that
+file (the bundled VSCode/Zed tasks do it for you), and the answer is
+streamed in right below as "A: ...". Next question goes after the next
+"Q:" -- the whole conversation lives in the file, and previous Q/A
+pairs are sent to the model as history.
+
+Zero dependencies: only the Python 3 standard library is used, so
+there is nothing to `pip install` and nothing to download except
+Python itself (preinstalled on almost every Linux/macOS machine;
+on Windows the `py` launcher usually ships with it -- see chat.ps1
+for a no-Python fallback).
+
+Usage:
+    python3 chat.py chat.txt                 # answer the pending Q:
+    python3 chat.py --text "why is sky blue?" chat.txt
+                                             # append a new Q/A pair
+    python3 chat.py --text "why is sky blue?"# print answer to stdout
+    python3 chat.py --demo chat.txt          # offline fake answer
+    python3 chat.py --pipe                   # editor extension mode (JSON stdin/stdout)
+
+Configuration (first match wins):
+    --config PATH | $AI_CONFIG | config.txt next to this script |
+    ./config.txt in the current directory | environment variables
+    (AI_PROVIDER / AI_API_KEY / AI_MODEL, or provider specific keys
+    like OPENROUTER_API_KEY). See config.example.txt.
+
+Providers: openrouter | openai (ChatGPT) | anthropic (Claude) |
+           nvidia (NIM) | ollama (local) | demo (offline fake)
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+VERSION = "1.0.0"
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful assistant chatting inside a plain-text file. "
+    "Answer concisely and clearly. Plain text or Markdown is fine."
+)
+
+# provider -> defaults. Everything here can be overridden in config.txt
+# (provider=, api_key=, model=, base_url=).
+PROVIDERS = {
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o-mini",
+        "env_key": "OPENROUTER_API_KEY",
+        "label": "OpenRouter",
+    },
+    "openai": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "env_key": "OPENAI_API_KEY",
+        "label": "OpenAI (ChatGPT)",
+    },
+    "anthropic": {
+        # Native Messages API (the OpenAI-compat endpoint at
+        # https://api.anthropic.com/v1 is only meant for testing).
+        "base_url": "https://api.anthropic.com/v1/messages",
+        "model": "claude-sonnet-4-5",
+        "env_key": "ANTHROPIC_API_KEY",
+        "label": "Anthropic (Claude)",
+    },
+    "nvidia": {
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "model": "meta/llama-3.1-8b-instruct",
+        "env_key": "NVIDIA_API_KEY",
+        "label": "NVIDIA NIM",
+    },
+    "ollama": {
+        "base_url": "http://localhost:11434/v1",
+        "model": "llama3.2",
+        "env_key": None,  # local, no key needed
+        "label": "Ollama (local)",
+    },
+    "demo": {
+        "base_url": "",
+        "model": "demo",
+        "env_key": None,  # offline fake, no key/network needed
+        "label": "Demo (offline)",
+    },
+}
+
+PROVIDER_ALIASES = {
+    "chatgpt": "openai",
+    "gpt": "openai",
+    "claude": "anthropic",
+    "nim": "nvidia",
+    "open-router": "openrouter",
+}
+
+USER_MARKERS = {"q", "question", "you", "user"}
+ASSISTANT_MARKERS = {"a", "answer", "assistant"}
+# A marker may be bare ("Q: ...", as in chat.md / notes.txt) or tucked
+# behind a comment token ("# Q: ..." in Python, "// Q: ..." in JS), so
+# the same protocol works inside code files without breaking syntax.
+MARKER_RE = re.compile(
+    r"^\s*(#|//|--|<!--)?\s*(Q|Question|You|User|A|Assistant|Answer)\s*:\s?(.*)$",
+    re.IGNORECASE,
+)
+
+COMPLETE_SYSTEM_PROMPT = (
+    "You are a code completion engine inside a text editor. The user "
+    "gives you a file and an instruction. Output ONLY the completed "
+    "code: no explanations, no markdown fences, no commentary. Match "
+    "the style and indentation of the surrounding code."
+)
+
+
+class UsageError(Exception):
+    """Friendly, user-facing error (bad config, missing key, ...)."""
+
+
+# --------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------
+
+def parse_config_text(text):
+    """Parse simple `key=value` lines (# comments allowed)."""
+    cfg = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().lower()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]  # quoted: keep everything inside verbatim
+        else:
+            hash_idx = value.find(" #")  # unquoted: strip trailing inline comment
+            if hash_idx != -1:
+                value = value[:hash_idx].rstrip()
+        cfg[key] = value
+    return cfg
+
+
+def find_config_file(explicit=None):
+    """Locate config.txt: explicit arg -> $AI_CONFIG -> next to this
+    script (i.e. the pendrive root) -> ./config.txt."""
+    candidates = []
+    if explicit:
+        candidates.append(explicit)
+    if os.environ.get("AI_CONFIG"):
+        candidates.append(os.environ["AI_CONFIG"])
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.txt"))
+    candidates.append(os.path.join(os.getcwd(), "config.txt"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def load_config(explicit=None):
+    path = find_config_file(explicit)
+    cfg = {}
+    if path:
+        with open(path, encoding="utf-8-sig") as fh:
+            cfg = parse_config_text(fh.read())
+    # Environment overrides config file.
+    env_map = {
+        "provider": "AI_PROVIDER",
+        "api_key": "AI_API_KEY",
+        "model": "AI_MODEL",
+        "base_url": "AI_BASE_URL",
+    }
+    for key, env_name in env_map.items():
+        if os.environ.get(env_name):
+            cfg[key] = os.environ[env_name]
+    cfg["_config_path"] = path
+    return cfg
+
+
+def resolve_provider(cfg, cli_provider=None, cli_model=None):
+    """Merge config + env into a concrete provider description."""
+    name = (cli_provider or cfg.get("provider") or "openrouter").strip().lower()
+    name = PROVIDER_ALIASES.get(name, name)
+    if name not in PROVIDERS:
+        known = ", ".join(sorted(PROVIDERS))
+        raise UsageError(f"Unknown provider {name!r}. Known providers: {known}.")
+    spec = dict(PROVIDERS[name])
+    spec["name"] = name
+
+    # API key: config -> generic env -> provider-specific env.
+    api_key = cfg.get("api_key", "").strip()
+    if not api_key and spec.get("env_key"):
+        api_key = os.environ.get(spec["env_key"], "").strip()
+    spec["api_key"] = api_key
+
+    spec["model"] = (cli_model or cfg.get("model") or spec["model"]).strip()
+    spec["base_url"] = (cfg.get("base_url") or spec["base_url"]).strip().rstrip("/")
+    spec["system_prompt"] = cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
+
+    try:
+        spec["temperature"] = float(cfg.get("temperature", "0.7"))
+    except ValueError:
+        spec["temperature"] = 0.7
+    try:
+        spec["max_tokens"] = int(cfg.get("max_tokens")) if cfg.get("max_tokens") else None
+    except ValueError:
+        spec["max_tokens"] = None
+    try:
+        spec["max_turns"] = int(cfg.get("max_turns", "20"))
+    except ValueError:
+        spec["max_turns"] = 20
+
+    if name not in ("demo", "ollama") and not api_key:
+        where = cfg.get("_config_path") or "your config.txt"
+        raise UsageError(
+            f"No API key found for {spec['label']}.\n"
+            f"  Put it in {where}:   api_key=YOUR_KEY_HERE\n"
+            f"  (copy config.example.txt to config.txt and fill it in),\n"
+            f"  or set the {spec.get('env_key') or 'AI_API_KEY'} environment variable."
+        )
+    return spec
+
+
+# --------------------------------------------------------------------------
+# chat file format:  lines starting with "Q:" / "A:" (aliases allowed)
+# --------------------------------------------------------------------------
+
+def parse_turns(text):
+    """Split file text into [{'role': 'user'|'assistant', 'text': str}].
+
+    Anything before the first marker is a preamble and is ignored.
+    Empty turns (like the trailing "Q: " scaffold we leave ready for
+    the next question) are dropped.
+    """
+    turns = []
+    current = None
+    for line in text.splitlines():
+        m = MARKER_RE.match(line)
+        if m:
+            marker = m.group(2).lower()
+            role = "user" if marker in USER_MARKERS else "assistant"
+            # comment token in front of the marker ("# " / "// " / ...), or ""
+            prefix = (m.group(1) + " ") if m.group(1) else ""
+            current = {"role": role, "prefix": prefix, "lines": [m.group(3)]}
+            turns.append(current)
+        elif current is not None:
+            current["lines"].append(line)
+    cleaned = []
+    for turn in turns:
+        body = "\n".join(turn["lines"]).strip()
+        if body:
+            cleaned.append({"role": turn["role"], "prefix": turn["prefix"], "text": body})
+    return cleaned
+
+
+def pending_turn(turns):
+    """The last user turn dict if it has no assistant reply yet, else None."""
+    if turns and turns[-1]["role"] == "user":
+        return turns[-1]
+    return None
+
+
+def pending_question(turns):
+    """The last user turn if it has no assistant reply yet, else None."""
+    turn = pending_turn(turns)
+    return turn["text"] if turn else None
+
+
+# File extension -> line-comment prefix, used to format answers when a
+# file has no existing comment markers to learn the style from.
+EXT_COMMENT_PREFIX = {
+    ".py": "# ", ".sh": "# ", ".bash": "# ", ".rb": "# ", ".pl": "# ",
+    ".pm": "# ", ".r": "# ", ".yaml": "# ", ".yml": "# ",
+    ".js": "// ", ".mjs": "// ", ".ts": "// ", ".java": "// ", ".c": "// ",
+    ".h": "// ", ".cpp": "// ", ".hpp": "// ", ".cs": "// ", ".go": "// ",
+    ".rs": "// ", ".php": "// ", ".swift": "// ", ".kt": "// ", ".scala": "// ",
+    ".sql": "-- ", ".lua": "-- ", ".hs": "-- ",
+    ".html": "<!-- ", ".xml": "<!-- ",
+}
+
+
+def comment_prefix_for(path, turns):
+    """Comment prefix ('# ', '// ', ...) for answers appended to `path`:
+    reuse the style of the file's existing markers when present."""
+    for turn in reversed(turns):
+        if turn.get("prefix"):
+            return turn["prefix"]
+    ext = os.path.splitext(path or "")[1].lower()
+    return EXT_COMMENT_PREFIX.get(ext, "")
+
+
+def build_messages(turns, spec, extra_user_text=None):
+    """Turn list -> provider messages, capped at max_turns, with any
+    consecutive same-role turns merged (some APIs insist on alternating)."""
+    history = list(turns)
+    if extra_user_text is not None:
+        history.append({"role": "user", "text": extra_user_text})
+    if spec["max_turns"] and len(history) > spec["max_turns"]:
+        history = history[-spec["max_turns"]:]
+    while history and history[0]["role"] == "assistant":
+        history = history[1:]  # chat APIs require the first message to be a user turn
+    messages = []
+    for turn in history:
+        if messages and messages[-1]["role"] == turn["role"]:
+            messages[-1]["content"] += "\n\n" + turn["text"]
+        else:
+            messages.append({"role": turn["role"], "content": turn["text"]})
+    return messages
+
+
+def build_openai_payload(spec, messages, stream):
+    return {
+        "model": spec["model"],
+        "messages": [{"role": "system", "content": spec["system_prompt"]}] + messages,
+        "temperature": spec["temperature"],
+        "stream": stream,
+        **({"max_tokens": spec["max_tokens"]} if spec["max_tokens"] else {}),
+    }
+
+
+def build_anthropic_payload(spec, messages, stream):
+    return {
+        "model": spec["model"],
+        "max_tokens": spec["max_tokens"] or 1024,
+        "system": spec["system_prompt"],
+        "messages": messages,
+        "temperature": spec["temperature"],
+        "stream": stream,
+    }
+
+
+# --------------------------------------------------------------------------
+# HTTP streaming (stdlib urllib only)
+# --------------------------------------------------------------------------
+
+def _request(spec, url, payload, extra_headers):
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    headers.update(extra_headers)
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        return urllib.request.urlopen(req, timeout=300)
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:500].strip()
+        raise UsageError(f"{spec['label']} returned HTTP {e.code}: {detail}") from e
+    except urllib.error.URLError as e:
+        raise UsageError(
+            f"Could not reach {spec['label']} at {url} ({e.reason}). "
+            "Check your internet connection / base_url."
+        ) from e
+
+
+def stream_openai_compat(spec, messages):
+    """Yield text chunks from an OpenAI-compatible chat-completions API."""
+    url = spec["base_url"] + "/chat/completions"
+    headers = {"Authorization": f"Bearer {spec['api_key']}"}
+    if spec["name"] == "openrouter":
+        headers["X-Title"] = "Pendrive AI Chat"
+    resp = _request(spec, url, build_openai_payload(spec, messages, True), headers)
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                delta = chunk.get("choices", [{}])[0].get("delta", {}) or {}
+                text = delta.get("content")
+                if text:
+                    yield text
+            elif line.startswith("{"):
+                # Server ignored stream=true and sent one JSON body.
+                try:
+                    data = json.loads(line)
+                    yield data["choices"][0]["message"]["content"]
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    continue
+
+
+def stream_anthropic(spec, messages):
+    """Yield text chunks from the native Anthropic Messages API."""
+    headers = {
+        "x-api-key": spec["api_key"],
+        "anthropic-version": "2023-06-01",
+    }
+    resp = _request(
+        spec, spec["base_url"], build_anthropic_payload(spec, messages, True), headers
+    )
+    with resp:
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    yield delta["text"]
+            elif event.get("type") == "message_stop":
+                break
+
+
+def stream_demo(spec, messages):
+    """Offline fake answer, streamed word by word (no network, no key)."""
+    last = messages[-1]["content"] if messages else ""
+    answer = (
+        "[demo mode - no API was called]\n"
+        f"You asked: {last[:300]}\n\n"
+        "This is a pretend answer so you can test the whole loop offline. "
+        "To get real answers, copy config.example.txt to config.txt in this "
+        "folder, paste your API key there, set provider= (openrouter, "
+        "openai, anthropic or nvidia), save, and run me again."
+    )
+    for word in answer.split(" "):
+        yield word + " "
+
+
+def make_stream(spec, messages):
+    if spec["name"] == "demo":
+        return stream_demo(spec, messages)
+    if spec["name"] == "anthropic":
+        return stream_anthropic(spec, messages)
+    return stream_openai_compat(spec, messages)
+
+
+# --------------------------------------------------------------------------
+# --pipe mode: machine protocol used by the VSCode extension
+# (stdin: one JSON request; stdout: JSON lines -- delta/done/error)
+# --------------------------------------------------------------------------
+
+def build_complete_messages(spec, request):
+    """Code-completion request -> messages (instruction + context)."""
+    instruction = (request.get("instruction") or "Complete the code.").strip()
+    before = (request.get("codeBefore") or "")[-8000:]
+    selection = request.get("selection") or ""
+    if len(selection) > 12000:  # keep both ends of a huge selection
+        selection = selection[:6000] + "\n# ... [selection truncated] ...\n" + selection[-6000:]
+    after = (request.get("codeAfter") or "")[:4000]
+    filename = request.get("fileName") or ""
+    parts = []
+    if filename:
+        parts.append(f"File: {filename}")
+    parts.append(f"Instruction: {instruction}")
+    if before:
+        parts.append("--- code before the cursor/selection ---\n" + before)
+    if selection:
+        parts.append("--- code to complete or rewrite ---\n" + selection)
+    else:
+        parts.append("--- code to continue from the cursor ---\n"
+                     "(output code that continues immediately from here)")
+    if after:
+        parts.append("--- code after (context only; do not repeat it) ---\n" + after)
+    parts.append("Output only the code, nothing else.")
+    return [{"role": "user", "content": "\n\n".join(parts)}]
+
+
+def strip_code_fences(chunks):
+    """Drop a leading ```lang fence line and trailing ``` from a stream.
+
+    Holds back the last 3 characters so a closing fence split across
+    chunks is still recognised. Yields the (possibly unchanged) code.
+    """
+    iterator = iter(chunks)
+    buffer = ""
+    # Phase 1: gather until the first non-blank content can be classified
+    # (leading blank lines must not hide a fence; a possible fence needs
+    # its full first line before we decide).
+    for chunk in iterator:
+        buffer += chunk
+        stripped = buffer.lstrip()
+        if not stripped:
+            continue  # only whitespace so far; keep gathering
+        if stripped.startswith("```") or not stripped.strip("`"):
+            if "\n" in stripped:
+                break
+            continue
+        break  # definitely not a fence
+    buffer = buffer.lstrip()
+    if buffer.startswith("```"):
+        nl = buffer.find("\n")
+        buffer = buffer[nl + 1:] if nl >= 0 else ""
+    # (any leading blank lines are dropped; harmless for code completion)
+    tail = buffer
+    for chunk in iterator:
+        tail += chunk
+        if len(tail) > 3:
+            yield tail[:-3]
+            tail = tail[-3:]
+    stripped = tail.rstrip()
+    if stripped.endswith("```"):
+        yield stripped[:-3]
+    elif tail:
+        yield tail
+
+
+def _pipe_emit(out, obj):
+    out.write(json.dumps(obj) + "\n")
+    out.flush()
+
+
+def run_pipe_mode(request, cfg, cli_provider, cli_model, out):
+    """Serve one JSON request; stream JSON lines to `out`. Returns exit code."""
+    try:
+        spec = resolve_provider(
+            cfg,
+            request.get("provider") or cli_provider,
+            request.get("model") or cli_model,
+        )
+        mode = request.get("mode") or "pending"
+        if mode == "complete":
+            spec = dict(spec, system_prompt=COMPLETE_SYSTEM_PROMPT)
+            messages = build_complete_messages(spec, request)
+            stream = strip_code_fences(make_stream(spec, messages))
+        elif mode == "text":
+            question = (request.get("text") or "").strip()
+            if not question:
+                raise UsageError("text/question is empty")
+            turns = parse_turns(request.get("content") or "")
+            messages = build_messages(turns, spec, extra_user_text=question)
+            stream = neutralize_stream(make_stream(spec, messages))
+        elif mode == "pending":
+            turns = parse_turns(request.get("content") or "")
+            if pending_question(turns) is None:
+                raise UsageError(
+                    "No unanswered Q: found in this file. "
+                    "Add a line like 'Q: your question' first (in code files: '# Q: ...')."
+                )
+            messages = build_messages(turns, spec)
+            stream = neutralize_stream(make_stream(spec, messages))
+        else:
+            raise UsageError(f"Unknown pipe mode {mode!r}")
+        for chunk in stream:
+            _pipe_emit(out, {"type": "delta", "text": chunk})
+        _pipe_emit(out, {"type": "done"})
+        return 0
+    except UsageError as e:
+        _pipe_emit(out, {"type": "error", "message": str(e)})
+        return 1
+    except BrokenPipeError:
+        return 1  # consumer (editor) went away; nothing useful left to say
+    except Exception as e:  # the extension host should never see a crash
+        _pipe_emit(out, {"type": "error", "message": f"{type(e).__name__}: {e}"})
+        return 1
+
+
+# --------------------------------------------------------------------------
+# writing answers back into the file
+# --------------------------------------------------------------------------
+
+def detect_newline(text):
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def separator(content, nl):
+    """Newlines needed so the next block starts after a blank line."""
+    if not content:
+        return ""
+    if content.endswith(nl + nl):
+        return ""
+    if content.endswith(nl):
+        return nl
+    return nl + nl
+
+
+def _zwsp_guard(line):
+    """Prefix a marker-looking line with U+200B (zero-width space) so it
+    stays visible text but is no longer parsed as a Q:/A: marker. This
+    stops model answers (or pasted selections) that contain lines like
+    'Q: ...' from corrupting the conversation history on re-parse."""
+    return ("\u200b" + line) if MARKER_RE.match(line) else line
+
+
+def neutralize_marker_lines(text):
+    return "\n".join(_zwsp_guard(line) for line in text.split("\n"))
+
+
+def neutralize_stream(chunks):
+    """Line-buffered version of neutralize_marker_lines for streams."""
+    buffer = ""
+    for chunk in chunks:
+        buffer += chunk
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield _zwsp_guard(line) + "\n" if line else "\n"
+    if buffer:
+        yield _zwsp_guard(buffer)
+
+
+def prefix_stream(chunks, comment_prefix):
+    """Yield chunks with `comment_prefix` inserted at every line start
+    after the first, so a multi-line answer stays valid commented code
+    (e.g. every line of the answer in a .py file starts with '# ')."""
+    if not comment_prefix:
+        yield from chunks
+        return
+    buffer = ""
+    at_line_start = False
+    for chunk in chunks:
+        if at_line_start and chunk:
+            yield comment_prefix
+            at_line_start = False
+        buffer += chunk
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield line + "\n"
+            at_line_start = True
+            if buffer:
+                yield comment_prefix
+                at_line_start = False
+    if buffer:
+        yield buffer
+
+
+def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
+    """Append head (e.g. blank line + 'A: '), stream the answer in
+    (comment-prefixed per line when comment_prefix is given), then
+    leave a fresh 'Q: ' scaffold for the next question."""
+    with open(path, "a", encoding="utf-8", newline="") as fh:
+        fh.write(head)
+        fh.flush()
+        got_any = False
+        try:
+            for chunk in prefix_stream(neutralize_stream(chunk_factory()), comment_prefix):
+                fh.write(chunk)
+                fh.flush()
+                got_any = True
+            if not got_any:
+                fh.write("(empty response from the model)")
+        except UsageError as e:
+            fh.write(f"{nl}{nl}{comment_prefix}(error: {e})")
+            fh.flush()
+            raise
+        fh.write(f"{nl}{nl}{comment_prefix}Q: ")
+        fh.flush()
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="chat.py",
+        description="Answer the pending 'Q:' in a text file, in place.",
+        epilog="Providers: openrouter | openai | anthropic | nvidia | ollama | demo",
+    )
+    parser.add_argument("file", nargs="?", help="chat .txt file to answer in")
+    parser.add_argument("--text", metavar="QUESTION",
+                        help="append this as a new Q: and answer it")
+    parser.add_argument("--config", metavar="PATH", help="config file (default: config.txt beside chat.py)")
+    parser.add_argument("--provider", help="override provider from config/env")
+    parser.add_argument("--model", help="override model from config/env")
+    parser.add_argument("--demo", action="store_true", help="offline fake answer (no key/network)")
+    parser.add_argument("--if-pending", action="store_true",
+                        help="exit 0 silently when there is no unanswered Q: (for editor file watchers)")
+    parser.add_argument("--pipe", action="store_true",
+                        help="editor mode: read one JSON request from stdin, stream JSON lines to stdout")
+    parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
+    args = parser.parse_args(argv)
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+    try:
+        cfg = load_config(args.config)
+    except Exception as e:  # unreadable config file etc.
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if args.demo:
+        cfg["provider"] = "demo"
+
+    # --- pipe mode (VSCode extension): JSON in on stdin, JSONL out --------
+    if args.pipe:
+        try:
+            request = json.loads(sys.stdin.read())
+        except json.JSONDecodeError as e:
+            _pipe_emit(sys.stdout, {"type": "error", "message": f"bad JSON request: {e}"})
+            return 1
+        return run_pipe_mode(request, cfg, args.provider, args.model, sys.stdout)
+
+    try:
+        spec = resolve_provider(cfg, args.provider, args.model)
+    except UsageError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    # --- mode 1: --text QUESTION [FILE] -----------------------------------
+    if args.text is not None:
+        if not args.text.strip():
+            print("error: --text is empty", file=sys.stderr)
+            return 1
+        if args.file:
+            content = ""
+            if os.path.isfile(args.file):
+                try:
+                    with open(args.file, encoding="utf-8-sig") as fh:
+                        content = fh.read()
+                except (OSError, UnicodeDecodeError) as e:
+                    print(f"error: cannot read {args.file}: {e}", file=sys.stderr)
+                    return 1
+            nl = detect_newline(content)
+            turns = parse_turns(content)
+            qtext = neutralize_marker_lines(args.text.strip())
+            messages = build_messages(turns, spec, extra_user_text=qtext)
+            cp = comment_prefix_for(args.file, turns)
+            head = (
+                separator(content, nl)
+                + f"{cp}Q: {qtext}{nl}{nl}{cp}A: "
+            )
+            try:
+                answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
+            except UsageError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 1
+            except OSError as e:
+                print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
+                return 1
+            print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+            return 0
+        messages = build_messages([], spec, extra_user_text=args.text.strip())
+        try:
+            for chunk in make_stream(spec, messages):
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+        except UsageError as e:
+            print(f"\nerror: {e}", file=sys.stderr)
+            return 1
+        print()
+        return 0
+
+    # --- mode 2: answer pending Q: in FILE --------------------------------
+    if not args.file:
+        parser.print_help(sys.stderr)
+        return 2
+    if not os.path.isfile(args.file):
+        print(f"error: file not found: {args.file}", file=sys.stderr)
+        return 1
+    try:
+        with open(args.file, encoding="utf-8-sig") as fh:
+            content = fh.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"error: cannot read {args.file}: {e}", file=sys.stderr)
+        return 1
+    nl = detect_newline(content)
+    turns = parse_turns(content)
+    pending = pending_turn(turns)
+    if pending is None:
+        if args.if_pending:
+            return 0  # watcher mode: nothing to do is success, stay silent
+        if not turns:
+            print(
+                "error: no 'Q:' question found in this file.\n"
+                "Add a line like:  Q: What is the capital of Nepal?",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "error: nothing to answer - the last Q: already has an A:.\n"
+                "Type your next question after the trailing 'Q: ' and run again.",
+                file=sys.stderr,
+            )
+        return 1
+    messages = build_messages(turns, spec)
+    cp = pending.get("prefix", "")
+    head = separator(content, nl) + f"{cp}A: "
+    try:
+        answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
+    except UsageError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except OSError as e:
+        print(f"error: cannot write {args.file}: {e}", file=sys.stderr)
+        return 1
+    print(f"Answered in {args.file} via {spec['label']} ({spec['model']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,86 @@
+{
+  "name": "pendrive-ai-chat",
+  "displayName": "Pendrive AI Chat",
+  "description": "Chat with AI inside any text or code file, powered by a script + API key that live on your pendrive. Type a question (Q: ...), save, and the answer appears in the file. Works on files anywhere on disk — chat.md, Python, JS, notes — not just in one folder.",
+  "version": "1.0.0",
+  "publisher": "pendrive-ai",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/c4us4l1ty/project.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "pendriveAI.ask",
+        "title": "Pendrive AI: Ask (answer pending Q: in this file)"
+      },
+      {
+        "command": "pendriveAI.askSelection",
+        "title": "Pendrive AI: Ask About Selected Text"
+      },
+      {
+        "command": "pendriveAI.complete",
+        "title": "Pendrive AI: Complete Code at Cursor / Selection"
+      },
+      {
+        "command": "pendriveAI.setConfig",
+        "title": "Pendrive AI: Set Config File (on pendrive)…"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "pendriveAI.askSelection",
+          "when": "editorHasSelection && editorTextFocus",
+          "group": "navigation"
+        },
+        {
+          "command": "pendriveAI.complete",
+          "when": "editorTextFocus",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Pendrive AI",
+      "properties": {
+        "pendriveAI.askOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a file with an unanswered 'Q:' line is saved, automatically ask and stream the answer into the file. (chat.md, .txt, '# Q:' in code, '// Q:' in JS…)"
+        },
+        "pendriveAI.configPath": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute path to config.txt on the pendrive (with provider=, api_key=, model=). Overrides the path written by the installer. Leave empty to use the installer's pointer."
+        },
+        "pendriveAI.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional absolute path to a Python 3 interpreter. Leave empty to auto-detect (py -3 / python3 / python), falling back to chat.ps1 on Windows."
+        },
+        "pendriveAI.usePowerShellFallback": {
+          "type": "boolean",
+          "default": true,
+          "description": "Windows only: if no Python is found, run chat.ps1 (built-in PowerShell, no install needed, non-streaming)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "node --check extension.js"
+  }
+}

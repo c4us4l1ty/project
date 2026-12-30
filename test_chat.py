@@ -1,0 +1,438 @@
+"""Tests for chat.py -- run with:  python3 -m unittest -v
+(stdlib unittest only, no network: the demo provider is used.)
+"""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+import unittest.mock
+import urllib.error
+
+import chat
+
+
+SAMPLE = """\
+# instructions are a preamble and must be ignored
+Q: What is 2 + 2?
+
+A: 4.
+
+Q: And what is 3 + 3?
+"""
+
+SAMPLE_ANSWERED = """\
+Q: What is 2 + 2?
+
+A: 4.
+"""
+
+SAMPLE_SCAFFOLD = """\
+Q: What is 2 + 2?
+
+A: 4.
+
+Q: """
+
+MULTILINE = """\
+Question: explain recursion.
+Give a tiny example please.
+
+Assistant: Recursion is ...
+Still the same answer.
+"""
+
+
+class TestParseTurns(unittest.TestCase):
+    def test_simple_pairs(self):
+        turns = chat.parse_turns(SAMPLE)
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant", "user"])
+        self.assertEqual(turns[0]["text"], "What is 2 + 2?")
+        self.assertEqual(turns[1]["text"], "4.")
+        self.assertEqual(turns[2]["text"], "And what is 3 + 3?")
+
+    def test_pending_detection(self):
+        self.assertEqual(chat.pending_question(chat.parse_turns(SAMPLE)), "And what is 3 + 3?")
+        self.assertIsNone(chat.pending_question(chat.parse_turns(SAMPLE_ANSWERED)))
+        # trailing empty "Q: " scaffold must not count as pending
+        self.assertIsNone(chat.pending_question(chat.parse_turns(SAMPLE_SCAFFOLD)))
+
+    def test_aliases_and_multiline(self):
+        turns = chat.parse_turns(MULTILINE)
+        self.assertEqual(len(turns), 2)
+        self.assertIn("tiny example", turns[0]["text"])
+        self.assertIn("Still the same answer.", turns[1]["text"])
+
+    def test_preamble_ignored(self):
+        turns = chat.parse_turns("# hello\nno markers here\n")
+        self.assertEqual(turns, [])
+
+
+class TestMessages(unittest.TestCase):
+    def test_history_and_merge(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        turns = chat.parse_turns(SAMPLE)
+        msgs = chat.build_messages(turns, spec)
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user"])
+
+    def test_max_turns_caps_history(self):
+        spec = chat.resolve_provider({"provider": "demo", "max_turns": "1"})
+        turns = chat.parse_turns(SAMPLE)
+        msgs = chat.build_messages(turns, spec)
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["content"], "And what is 3 + 3?")
+
+
+class TestPayloads(unittest.TestCase):
+    def test_openai_payload_has_system_first(self):
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "sk-test"})
+        payload = chat.build_openai_payload(spec, [{"role": "user", "content": "hi"}], False)
+        self.assertEqual(payload["messages"][0]["role"], "system")
+        self.assertEqual(payload["messages"][1]["content"], "hi")
+        self.assertEqual(payload["base_url"] if "base_url" in payload else spec["base_url"],
+                         "https://api.openai.com/v1")
+
+    def test_anthropic_payload_separates_system_and_requires_max_tokens(self):
+        spec = chat.resolve_provider({"provider": "anthropic", "api_key": "sk-ant-test"})
+        payload = chat.build_anthropic_payload(spec, [{"role": "user", "content": "hi"}], False)
+        self.assertIn("system", payload)
+        self.assertGreater(payload["max_tokens"], 0)
+        self.assertTrue(all(m["role"] != "system" for m in payload["messages"]))
+
+
+class TestConfig(unittest.TestCase):
+    def test_parse_config_text(self):
+        cfg = chat.parse_config_text(
+            "# comment\nprovider=openrouter\napi_key = \"sk-123\" \n\nmodel = openai/gpt-4o-mini\n"
+        )
+        self.assertEqual(cfg["provider"], "openrouter")
+        self.assertEqual(cfg["api_key"], "sk-123")
+        self.assertEqual(cfg["model"], "openai/gpt-4o-mini")
+
+    def test_missing_key_is_friendly_error(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(chat.UsageError):
+                chat.resolve_provider({"provider": "openai"})
+
+    def test_env_key_satisfies_provider(self):
+        with unittest.mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-env"}, clear=True):
+            spec = chat.resolve_provider({"provider": "openai"})
+        self.assertEqual(spec["api_key"], "sk-env")
+
+    def test_aliases(self):
+        self.assertEqual(chat.resolve_provider({"provider": "claude", "api_key": "x"})["name"], "anthropic")
+        self.assertEqual(chat.resolve_provider({"provider": "chatgpt", "api_key": "x"})["name"], "openai")
+
+
+class TestEndToEndDemo(unittest.TestCase):
+    def run_in_tempfile(self, content, *extra_args):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "chat.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            rc = chat.main(["--demo", *extra_args, path])
+            with open(path, encoding="utf-8") as fh:
+                return rc, fh.read()
+
+    def test_answers_pending_question_in_file(self):
+        rc, out = self.run_in_tempfile(SAMPLE)
+        self.assertEqual(rc, 0)
+        self.assertIn("A: [demo mode", out)
+        self.assertIn("You asked: And what is 3 + 3?", out)
+        self.assertTrue(out.rstrip().endswith("Q:"), "fresh Q: scaffold left behind")
+
+    def test_nothing_to_answer(self):
+        rc, out = self.run_in_tempfile(SAMPLE_ANSWERED)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out, SAMPLE_ANSWERED, "file must be untouched")
+
+    def test_text_mode_appends_pair(self):
+        rc, out = self.run_in_tempfile(SAMPLE_ANSWERED, "--text", "What is 5 + 5?")
+        self.assertEqual(rc, 0)
+        self.assertIn("Q: What is 5 + 5?", out)
+        self.assertIn("A: [demo mode", out)
+
+    def test_second_run_answers_followup_with_history(self):
+        rc, out = self.run_in_tempfile(SAMPLE)
+        self.assertEqual(rc, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "c.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(out)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write("What is the capital of Nepal?\n")
+            rc2 = chat.main(["--demo", path])
+            with open(path, encoding="utf-8") as fh:
+                out2 = fh.read()
+        self.assertEqual(rc2, 0)
+        self.assertIn("You asked: What is the capital of Nepal?", out2)
+
+
+class TestCommentAwareCli(unittest.TestCase):
+    """PyCharm watcher / terminal mode in code files: answers must be
+    comment-prefixed so the file stays valid code."""
+
+    def run_demo(self, content, filename="app.py", *extra_args):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, filename)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            rc = chat.main(["--demo", *extra_args, path])
+            with open(path, encoding="utf-8") as fh:
+                return rc, fh.read()
+
+    def test_python_file_answer_remains_valid_python(self):
+        rc, out = self.run_demo("# Q: say hi\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("# A: [demo mode", out)
+        self.assertIn("\n# You asked: say hi", out)
+        self.assertTrue(out.rstrip().endswith("# Q:"))
+        compile(out, "app.py", "exec")  # must not raise SyntaxError
+
+    def test_if_pending_silent_success_when_already_answered(self):
+        content = "# Q: done\n\n# A: ok\n"
+        rc, out = self.run_demo(content, "app.py", "--if-pending")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, content)
+
+    def test_if_pending_still_answers_pending_question(self):
+        rc, out = self.run_demo("# Q: hi\n", "app.py", "--if-pending")
+        self.assertEqual(rc, 0)
+        self.assertIn("# A: [demo mode", out)
+
+    def test_text_mode_learns_prefix_from_extension(self):
+        rc, out = self.run_demo("", "x.py", "--text", "hello?")
+        self.assertEqual(rc, 0)
+        self.assertIn("# Q: hello?", out)
+        self.assertIn("# A: [demo mode", out)
+
+    def test_markdown_stays_bare(self):
+        rc, out = self.run_demo("Q: hi\n", "chat.md")
+        self.assertEqual(rc, 0)
+        self.assertIn("\nA: [demo mode", out)
+        self.assertNotIn("# A:", out)
+
+    def test_prefix_stream(self):
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\nb", "\nc"]), "# ")), "a\n# b\n# c")
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\n"]), "# ")), "a\n")
+        # blank lines inside the answer become "# " lines (same formatting
+        # the VSCode extension produces via split-and-join)
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\n\nb"]), "# ")), "a\n# \n# b")
+        self.assertEqual("".join(chat.prefix_stream(iter(["x"]), "")), "x")
+
+    def test_parse_turn_carries_prefix(self):
+        turns = chat.parse_turns("# Q: hi\n\n// A: yo\n\nQ: bare\n")
+        self.assertEqual([t.get("prefix") for t in turns], ["# ", "// ", ""])
+
+
+class TestBugHuntFixes(unittest.TestCase):
+    """Regression tests from the pre-merge bug hunt."""
+
+    def test_leading_assistant_turns_dropped(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        turns = [{"role": "assistant", "text": "stale"}, {"role": "user", "text": "hi"}]
+        msgs = chat.build_messages(turns, spec)
+        self.assertEqual([m["role"] for m in msgs], ["user"])
+        self.assertEqual(msgs[0]["content"], "hi")
+
+    def test_inline_comment_stripped_from_unquoted_config_value(self):
+        cfg = chat.parse_config_text('api_key=sk-123 # mine\nmodel="gpt # x"\n')
+        self.assertEqual(cfg["api_key"], "sk-123")
+        self.assertEqual(cfg["model"], "gpt # x")  # quoted: verbatim
+
+    def test_complete_selection_truncated_at_both_ends(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        sel = "a" * 9000 + "b" * 9000
+        body = chat.build_complete_messages(spec, {"selection": sel})[0]["content"]
+        self.assertIn("[selection truncated]", body)
+        self.assertLess(len(body), len(sel))
+        self.assertIn("a" * 100, body)
+        self.assertIn("b" * 100, body)
+
+    def test_strip_fences_with_leading_blank_lines(self):
+        self.assertEqual("".join(chat.strip_code_fences(iter(["\n\n```python\nx=1\n```"]))), "x=1\n")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["\n", "\n``", "`python\nx=1"]))), "x=1")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["```"]))), "")
+
+    def test_neutralize_marker_lines(self):
+        out = chat.neutralize_marker_lines("Q: fake\nA: also fake\nnormal\n  Q: indented")
+        self.assertIn("\u200bQ: fake", out)
+        self.assertIn("\u200bA: also fake", out)
+        self.assertIn("\nnormal\n", out)
+        self.assertIn("\u200b  Q: indented", out)
+        # and the neutralized text no longer parses as markers
+        self.assertEqual(chat.parse_turns(out), [])
+
+    def test_answer_with_marker_lines_does_not_corrupt_history(self):
+        fake_stream = lambda spec, msgs: iter(["Q: not a real question\n", "A: not a real answer\n", "done\n"])
+        with unittest.mock.patch.object(chat, "stream_demo", fake_stream):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "chat.txt")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("Q: real question\n")
+                rc = chat.main(["--demo", path])
+                with open(path, encoding="utf-8") as fh:
+                    content = fh.read()
+        self.assertEqual(rc, 0)
+        turns = chat.parse_turns(content)
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant"])
+        self.assertIn("\u200bQ: not a real question", turns[1]["text"])
+
+    def test_directory_as_file_is_friendly_error_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = chat.main(["--demo", tmp])
+        self.assertEqual(rc, 1)
+
+    def test_binary_file_is_friendly_error_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bin.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"\xff\xfe\x00\x01binary")
+            rc = chat.main(["--demo", path])
+        self.assertEqual(rc, 1)
+
+
+class TestCommentMarkers(unittest.TestCase):
+    def test_hash_comment_markers_in_python_files(self):
+        turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")
+        self.assertEqual([t["role"] for t in turns], ["user", "assistant"])
+        self.assertEqual(chat.pending_question(turns), None)
+
+    def test_slash_comment_markers_and_pending(self):
+        turns = chat.parse_turns("// Q: explain this function\n")
+        self.assertEqual(chat.pending_question(turns), "explain this function")
+
+
+class TestPipeMode(unittest.TestCase):
+    def run_pipe(self, request):
+        out = io.StringIO()
+        rc = chat.run_pipe_mode(request, {"provider": "demo"}, None, None, out)
+        events = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        return rc, events
+
+    def test_pipe_pending_streams_deltas_then_done(self):
+        rc, events = self.run_pipe({"mode": "pending", "content": "Q: hi there\n"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[-1]["type"], "done")
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("[demo mode", answer)
+        self.assertIn("hi there", answer)
+
+    def test_pipe_pending_without_question_is_error_event(self):
+        rc, events = self.run_pipe({"mode": "pending", "content": "Q: done?\n\nA: yes.\n"})
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("No unanswered Q", events[-1]["message"])
+
+    def test_pipe_text_mode(self):
+        rc, events = self.run_pipe({"mode": "text", "content": "", "text": "why is the sky blue?"})
+        self.assertEqual(rc, 0)
+        answer = "".join(e["text"] for e in events if e["type"] == "delta")
+        self.assertIn("why is the sky blue?", answer)
+
+    def test_pipe_unknown_mode_is_error_event(self):
+        rc, events = self.run_pipe({"mode": "bogus", "content": ""})
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-1]["type"], "error")
+
+
+class TestCompleteMode(unittest.TestCase):
+    def test_complete_messages_carry_instruction_and_context(self):
+        spec = chat.resolve_provider({"provider": "demo"})
+        msgs = chat.build_complete_messages(spec, {
+            "instruction": "sort by second element",
+            "fileName": "app.py",
+            "codeBefore": "items = [(1, 2)]\n",
+            "selection": "items.sort()",
+            "codeAfter": "print(items)\n",
+        })
+        body = msgs[0]["content"]
+        self.assertIn("sort by second element", body)
+        self.assertIn("items.sort()", body)
+        self.assertIn("do not repeat it", body)
+        self.assertTrue(all(m["role"] == "user" for m in msgs))
+
+    def test_strip_code_fences_streaming(self):
+        chunks = ["```python\nprint(1\n", ")\n``", "`"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "print(1\n)\n")
+
+    def test_strip_code_fences_noop_without_fences(self):
+        chunks = ["print(1)\n", "print(2)\n"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "print(1)\nprint(2)\n")
+
+    def test_strip_code_fences_single_chunk(self):
+        chunks = ["```\ncode```"]
+        self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), "code")
+
+
+class FakeResponse:
+    """Minimal stand-in for an HTTPResponse: context manager + line iterator."""
+    def __init__(self, lines):
+        self._lines = lines
+        self.request = None
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def __iter__(self):
+        return iter(self._lines)
+
+
+def fake_urlopen_factory(lines, captured):
+    def _fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.headers)
+        captured["body"] = req.data
+        return FakeResponse(lines)
+    return _fake_urlopen
+
+
+class TestStreamingProviders(unittest.TestCase):
+    """Prove the SSE parsers + request shape with a mocked urlopen."""
+
+    def test_openai_compatible_sse(self):
+        lines = [
+            b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"world"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        captured = {}
+        spec = chat.resolve_provider({"provider": "openrouter", "api_key": "sk-test"})
+        with unittest.mock.patch.object(chat.urllib.request, "urlopen",
+                                         fake_urlopen_factory(lines, captured)):
+            out = "".join(chat.stream_openai_compat(spec, [{"role": "user", "content": "hi"}]))
+        self.assertEqual(out, "Hello world")
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer sk-test")
+
+    def test_anthropic_native_sse(self):
+        lines = [
+            b"event: content_block_delta\n",
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello "}}\n',
+            b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Claude"}}\n',
+            b'data: {"type":"message_stop"}\n',
+        ]
+        captured = {}
+        spec = chat.resolve_provider({"provider": "anthropic", "api_key": "sk-ant-test"})
+        with unittest.mock.patch.object(chat.urllib.request, "urlopen",
+                                         fake_urlopen_factory(lines, captured)):
+            out = "".join(chat.stream_anthropic(spec, [{"role": "user", "content": "hi"}]))
+        self.assertEqual(out, "Hello Claude")
+        self.assertEqual(captured["url"], "https://api.anthropic.com/v1/messages")
+        self.assertEqual(captured["headers"]["X-api-key"], "sk-ant-test")
+
+    def test_http_error_becomes_friendly_message(self):
+        def boom(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {},
+                                         io.BytesIO(b'{"error":"bad key"}'))
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "sk-bad"})
+        with unittest.mock.patch.object(chat.urllib.request, "urlopen", boom):
+            with self.assertRaises(chat.UsageError) as ctx:
+                list(chat.stream_openai_compat(spec, [{"role": "user", "content": "hi"}]))
+        self.assertIn("401", str(ctx.exception))
+        self.assertIn("bad key", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,9 @@
+{
+  // This workspace is meant to be opened FROM the pendrive folder.
+  // Auto-save ensures the editor task always sees your latest question
+  // (chat.py reads the file from disk), and that streamed answers
+  // land cleanly without unsaved-changes conflicts.
+  "files.autoSave": "afterDelay",
+  "files.autoSaveDelay": 1000,
+  "files.encoding": "utf8"
+}

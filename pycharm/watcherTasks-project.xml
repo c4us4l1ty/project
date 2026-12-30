@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Pendrive AI file watcher, per-project version.
+     Copy to your project .idea/watcherTasks.xml (merge the TaskOptions
+     into an existing file if you already have one), after replacing
+     __PROGRAM__ / __ARGS_PREFIX__ / __PENDRIVE_CHAT_PY__ with your
+     pendrive paths. install.ps1 -PycharmProject PATH /
+     install.sh PATH does this for you.
+     Trigger: file SAVE. chat.py edits in place, silently no-ops
+     when there is no unanswered Q, never retriggers itself. -->
+<project version="4">
+  <component name="ProjectTasksOptions">
+    <TaskOptions isEnabled="true">
+      <option name="arguments" value="__ARGS_PREFIX__&quot;__PENDRIVE_CHAT_PY__&quot; --if-pending &quot;$FilePath$&quot;" />
+      <option name="checkSyntaxErrors" value="false" />
+      <option name="description" value="Pendrive AI: on save, answer an unanswered Q: in the file." />
+      <option name="exitCodeBehavior" value="NEVER" />
+      <option name="fileExtension" value="" />
+      <option name="immediateSync" value="false" />
+      <option name="name" value="Pendrive AI Ask" />
+      <option name="output" value="" />
+      <option name="outputFilters">
+        <array />
+      </option>
+      <option name="outputFromStdout" value="false" />
+      <option name="passParentEnvs" value="true" />
+      <option name="program" value="__PROGRAM__" />
+      <option name="runOnExternalChanges" value="false" />
+      <option name="scopeName" value="Project Files" />
+      <option name="trackOnlyRoot" value="false" />
+      <option name="workingDir" value="$ProjectFileDir$" />
+      <envs />
+    </TaskOptions>
+  </component>
+</project>

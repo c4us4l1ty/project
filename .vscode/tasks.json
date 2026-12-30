@@ -1,0 +1,45 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "AI: Ask (answer last Q in this file)",
+      "type": "shell",
+      "command": "python3",
+      "args": ["${workspaceFolder}/chat.py", "${file}"],
+      "windows": {
+        "command": "py",
+        "args": ["-3", "${workspaceFolder}\\chat.py", "${file}"]
+      },
+      "linux": {
+        "command": "python3",
+        "args": ["${workspaceFolder}/chat.py", "${file}"]
+      },
+      "osx": {
+        "command": "python3",
+        "args": ["${workspaceFolder}/chat.py", "${file}"]
+      },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": []
+    },
+    {
+      "label": "AI: Ask about selected text",
+      "type": "shell",
+      "command": "python3",
+      "args": ["${workspaceFolder}/chat.py", "--text", "${selectedText}", "${file}"],
+      "windows": {
+        "command": "py",
+        "args": ["-3", "${workspaceFolder}\\chat.py", "--text", "${selectedText}", "${file}"]
+      },
+      "linux": {
+        "command": "python3",
+        "args": ["${workspaceFolder}/chat.py", "--text", "${selectedText}", "${file}"]
+      },
+      "osx": {
+        "command": "python3",
+        "args": ["${workspaceFolder}/chat.py", "--text", "${selectedText}", "${file}"]
+      },
+      "presentation": { "reveal": "always", "panel": "shared" },
+      "problemMatcher": []
+    }
+  ]
+}
