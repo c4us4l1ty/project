@@ -1077,7 +1077,7 @@ def _file_signature(path):
 
 
 def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
-              stop_event=None, max_ticks=None, log=None):
+              stop_event=None, max_ticks=None, log=None, stop_file=None):
     """Poll `roots` for saved files with an unanswered Q: and answer them.
 
     A changed file is only acted on once its signature has been stable
@@ -1102,6 +1102,13 @@ def run_watch(cfg, stream_for, roots, interval=1.0, settle=0.8,
     settling = {}  # path -> (signature, first-seen monotonic time)
     tick = 0
     while stop_event is None or not stop_event.is_set():
+        if stop_file and os.path.exists(stop_file):
+            try:
+                os.remove(stop_file)
+            except OSError:
+                pass
+            log("Watcher stopped (stop file).")
+            return 0
         tick += 1
         if max_ticks is not None and tick > max_ticks:
             break
@@ -1161,10 +1168,19 @@ def main(argv=None):
                         help="zero-install mode: monitor folders (default: Desktop/Documents/Downloads "
                              "or watch= in config) and answer any saved file with an unanswered Q:. "
                              "No editor extension needed. Ctrl+C to stop.")
+    parser.add_argument("--quiet", action="store_true",
+                        help="with --watch: no console output; log to .watch.log beside chat.py "
+                             "instead (background mode; stop with stop-watch.bat / Task Manager)")
     parser.add_argument("--pipe", action="store_true",
                         help="editor mode: read one JSON request from stdin, stream JSON lines to stdout")
     parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
     args = parser.parse_args(argv)
+
+    # pythonw (windowless) runs have no stdout/stderr; give prints somewhere safe.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1217,8 +1233,22 @@ def main(argv=None):
         except ValueError:
             interval = 1.0
         interval = min(max(interval, 0.3), 10.0)
+        watch_log = None
+        stop_file = None
+        if args.quiet:
+            base = os.path.dirname(os.path.abspath(__file__))
+            log_path = os.path.join(base, ".watch.log")
+            stop_file = os.path.join(base, ".watch-stop")
+
+            def watch_log(message):
+                try:
+                    with open(log_path, "a", encoding="utf-8") as fh:
+                        fh.write(message + "\n")
+                except OSError:
+                    pass  # pendrive pulled etc.: quiet means never crash on logging
         try:
-            return run_watch(cfg, stream_for, roots, interval=interval)
+            return run_watch(cfg, stream_for, roots, interval=interval,
+                             log=watch_log, stop_file=stop_file)
         except KeyboardInterrupt:
             print("\nWatcher stopped.")
             return 0

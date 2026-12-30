@@ -12,3 +12,8 @@ vscode-extension/chat.py
 vscode-extension/chat.ps1
 vscode-extension/LICENSE
 *.bak
+
+# Zero-install watcher runtime artifacts (quiet mode)
+.watch.log
+.watch-stop
+.free-models-cache.json

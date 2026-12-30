@@ -756,6 +756,19 @@ class TestWatchMode(unittest.TestCase):
                 self.assertEqual(fh.read(), "no question here\n")
 
 
+    def test_run_watch_stop_file_stops_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_path = os.path.join(tmp, ".watch-stop")
+            with open(stop_path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            logs = []
+            rc = chat.run_watch({}, self.demo_stream_for(), [tmp], interval=0.05,
+                                settle=0.15, stop_file=stop_path, log=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(stop_path))
+            self.assertTrue(any("stopped" in m for m in logs))
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")

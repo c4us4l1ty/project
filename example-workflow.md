@@ -251,9 +251,11 @@ Different school PC. Bob refuses to install anything — no extension, nothing.
 
 **Bob got even lazier.** He ran `install-autostart.bat` **once** on that
 PC. Now a tiny helper is already waiting from login; the moment Bob plugs
-in the pendrive it finds it (any drive letter) and starts the watcher
-minimized. Plug in → type → save → answer. No double-click, ever, on that
-PC. Undo = `install-autostart.bat -Remove` (or delete one shortcut).
+in the pendrive it finds it (any drive letter) and starts the watcher in
+**quiet background mode — no window at all** (it logs to `.watch.log` on
+the stick; `stop-watch.bat` stops it). Plug in → type → save → answer.
+No double-click, ever, on that PC. Undo = `install-autostart.bat -Remove`
+(or delete one shortcut).
 Windows still won't let a *brand-new* PC auto-run the stick on first
 plug-in — that one-time setup is the minimum any program can do.
 
