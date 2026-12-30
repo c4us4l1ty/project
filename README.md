@@ -338,7 +338,7 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-95 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+98 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
