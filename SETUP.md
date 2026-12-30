@@ -57,7 +57,7 @@ nvidia_key=nvapi-...
 | Mode | Do this once | Afterwards |
 |---|---|---|
 | **A. VSCode extension** | Double-click `install.bat` (Windows) / `sh install.sh`, then reload VSCode once | Open any file, type `Q: …` (in code `# Q: …`), **Ctrl+S** → answer streams in |
-| **B. Quiet watcher** ⭐ | Double-click `watch-quiet.bat` once per session — **or** `install-autostart.bat` once per PC for plug-and-go | Create/edit files in Desktop/Documents/Downloads; type `Q: …`, save — answer appears in any editor, even Notepad. Stop with `stop-watch.bat` |
+| **B. Quiet watcher** ⭐ | Windows: double-click `watch-quiet.bat` once per session — **or** `install-autostart.bat` once per PC. Linux: `sh watch-quiet.sh` per session — **or** `sh install-autostart.sh` once per user account (plug-and-go) | Create/edit files in Desktop/Documents/Downloads; type `Q: …`, save — answer appears in any editor, even Notepad. Stop with `stop-watch.bat` / `sh stop-watch.sh` |
 | **C. PyCharm** | `install.bat` (adds a File Watcher, no admin), restart PyCharm once | `# Q: …` in any project file, Ctrl+S → commented answer |
 
 For mode B with folders elsewhere (e.g. `C:\school\`), add one line to `config.txt`:
@@ -66,7 +66,7 @@ watch=C:\school
 ```
 
 ## 7. Your first real question 🎉
-1. Plug pendrive into the PC. (Mode A: nothing to do. Mode B autostart: nothing to do. Mode B manual: double-click `watch-quiet.bat` once.)
+1. Plug pendrive into the PC. (Mode A: nothing to do. Mode B autostart: nothing to do. Mode B manual: double-click `watch-quiet.bat` once — Linux: `sh watch-quiet.sh`.)
 2. Open/create a file, e.g. Desktop → `homework.py`, and type:
    ```python
    # Q: write a function that checks if a number is prime
@@ -75,7 +75,7 @@ watch=C:\school
 4. Copy the function into your program, run it. ✅ Follow-ups work too: type under the fresh `# Q:` line (`# Q: now make it faster`) and save again — it remembers the conversation.
 
 ## 8. Every day after that
-Just plug in and work. New PC? Run `install-autostart.bat` once (30 s) or double-click `watch-quiet.bat` that session. Ejecting? `stop-watch.bat` first (optional), then safe-eject.
+Just plug in and work. New PC? Run `install-autostart.bat` (Windows) / `sh install-autostart.sh` (Linux) once (30 s), or start the quiet watcher manually that session. Ejecting? `stop-watch.bat` / `sh stop-watch.sh` first (optional), then safe-eject.
 
 ---
 
@@ -90,4 +90,4 @@ Just plug in and work. New PC? Run `install-autostart.bat` once (30 s) or double
 | VSCode extension not triggering | Re-run `install.bat` (drive letters change), reload VSCode window once. |
 | "No API key" / account errors in file | That account is out (cap/key) — the chain already moved on; if *all* failed, the file shows each attempt. Check keys in `config.txt`. |
 | No Python on this Windows box | Use `watch.ps1` (visible) or `chat.ps1` instead of the `.bat` Python launchers — zero install either way. |
-| I moved/renamed the folder on the stick | Re-run `install-autostart.bat` (and `install.bat` for VSCode) from the new location so paths match. |
+| I moved/renamed the folder on the stick | Re-run `install-autostart.bat` / `sh install-autostart.sh` (and `install.bat` for VSCode) from the new location so paths match. |

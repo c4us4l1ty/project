@@ -105,6 +105,13 @@ Undo with `install-autostart.bat -Remove` or by deleting the shortcut
 allows: setup is one-time, yours, visible and removable — nothing can
 run from a plug-in on a PC that has never been set up.
 
+**Linux equivalent:** `sh watch-quiet.sh` runs the same quiet background
+watcher (logs to `.watch.log`; stop with `sh stop-watch.sh`), and
+`sh install-autostart.sh` once per user account installs an XDG autostart
+helper (`~/.config/autostart/`) that finds the pendrive under
+`/media/$USER/…`, `/run/media/$USER/…` or `/mnt` by the same relative
+folder path, on any mount label. Undo with `sh install-autostart.sh -Remove`.
+
 ### Mode B — Workspace mode (no install at all) — the original trick
 
 Open the *pendrive folder itself* as the project in VSCode/Zed, edit
@@ -327,7 +334,7 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-90 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+91 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
