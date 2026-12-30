@@ -36,6 +36,7 @@ Providers: openrouter | openai (ChatGPT) | anthropic (Claude) |
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -206,20 +207,24 @@ def resolve_provider(cfg, cli_provider=None, cli_model=None):
     spec["system_prompt"] = cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
 
     try:
-        spec["temperature"] = float(cfg.get("temperature", "0.7"))
-    except ValueError:
+        temp = float(cfg.get("temperature", "0.7"))
+        spec["temperature"] = min(max(temp, 0.0), 2.0) if math.isfinite(temp) else 0.7
+    except (TypeError, ValueError):
         spec["temperature"] = 0.7
     try:
-        spec["max_tokens"] = int(cfg.get("max_tokens")) if cfg.get("max_tokens") else None
-    except ValueError:
+        parsed_tokens = int(cfg.get("max_tokens")) if cfg.get("max_tokens") else None
+        spec["max_tokens"] = parsed_tokens if parsed_tokens and parsed_tokens > 0 else None
+    except (TypeError, ValueError):
         spec["max_tokens"] = None
     try:
-        spec["max_turns"] = int(cfg.get("max_turns", "20"))
-    except ValueError:
+        parsed_turns = int(cfg.get("max_turns", "20"))
+        spec["max_turns"] = parsed_turns if parsed_turns >= 0 else 20
+    except (TypeError, ValueError):
         spec["max_turns"] = 20
     try:
-        spec["timeout"] = int(cfg.get("timeout") or 300)
-    except ValueError:
+        parsed_timeout = int(cfg.get("timeout") or 300)
+        spec["timeout"] = parsed_timeout if parsed_timeout >= 1 else 300
+    except (TypeError, ValueError):
         spec["timeout"] = 300
 
     if name not in ("demo", "ollama") and not api_key:
@@ -318,6 +323,8 @@ def _read_free_cache(path):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         ts = float(data["ts"])
+        if not isinstance(data.get("ids"), list):
+            return None
         ids = [str(x) for x in data["ids"]]
         return (ts, ids) if ids else None
     except Exception:
@@ -392,6 +399,7 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
     keys for that provider (<provider>_keys=...) expand to one spec per
     account, tried in order."""
     notes = []
+    timeout_set = bool(cfg.get("timeout")) and str(cfg.get("timeout")).strip() not in ("", "0")
     raw_route = (cfg.get("route") or "").strip()
     eff = (cli_provider or cfg.get("provider") or "").strip().lower()
     eff = PROVIDER_ALIASES.get(eff, eff)
@@ -415,7 +423,7 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
                 spec = resolve_provider(sub, cli_provider, cli_model)
                 spec["account"] = idx + 1
                 specs.append(spec)
-            if not cfg.get("timeout"):
+            if not timeout_set:
                 for spec in specs:
                     spec["timeout"] = 60  # failover chain: fail fast per account
             return specs, notes
@@ -474,7 +482,7 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
                 continue
             if len(keys) > 1:
                 spec["account"] = idx + 1
-            if (len(uniq) > 1 or len(keys) > 1) and not cfg.get("timeout"):
+            if (len(uniq) > 1 or len(keys) > 1) and not timeout_set:
                 spec["timeout"] = 60  # fail fast per entry; the chain is the safety net
             specs.append(spec)
     # Aliases can duplicate an entry (route=chatgpt:x,openai:x): drop exact
@@ -691,6 +699,25 @@ def _request(spec, url, payload, extra_headers):
         ) from e
 
 
+def _content_to_text(value):
+    """Provider content may be a string, None, or an OpenAI-style parts
+    list ([{"type": "text", "text": ...}, ...]). Coerce to plain text;
+    anything unrecognized becomes "" (never crashes the stream)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = []
+        for part in value:
+            if isinstance(part, dict):
+                text = part.get("text") or part.get("content") or ""
+                if isinstance(text, str):
+                    parts.append(text)
+            elif isinstance(part, str):
+                parts.append(part)
+        return "".join(parts)
+    return ""
+
+
 def stream_openai_compat(spec, messages):
     """Yield text chunks from an OpenAI-compatible chat-completions API."""
     url = spec["base_url"] + "/chat/completions"
@@ -711,16 +738,21 @@ def stream_openai_compat(spec, messages):
                     chunk = json.loads(data)
                 except json.JSONDecodeError:
                     continue
-                delta = chunk.get("choices", [{}])[0].get("delta", {}) or {}
-                text = delta.get("content")
+                choices = chunk.get("choices") or []
+                delta = {}
+                if choices and isinstance(choices[0], dict):
+                    delta = choices[0].get("delta") or {}
+                text = _content_to_text(delta.get("content"))
                 if text:
                     yield text
             elif line.startswith("{"):
                 # Server ignored stream=true and sent one JSON body.
                 try:
                     data = json.loads(line)
-                    yield data["choices"][0]["message"]["content"]
-                except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+                    content = _content_to_text(data["choices"][0]["message"].get("content"))
+                    if content:
+                        yield content
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError, AttributeError):
                     continue
 
 

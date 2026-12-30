@@ -106,6 +106,7 @@ def build_with_zipfile(version):
         zf.writestr("[Content_Types].xml", CONTENT_TYPES)
         zf.writestr("extension.vsixmanifest", MANIFEST_TEMPLATE.format(version=version))
         for dirpath, _dirs, files in os.walk(EXT_DIR):
+            _dirs[:] = [d for d in _dirs if d not in ("node_modules", ".git")]
             for name in files:
                 if name in EXCLUDED_FROM_ZIP or name == ".vscodeignore":
                     continue

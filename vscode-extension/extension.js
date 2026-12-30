@@ -13,6 +13,7 @@
 
 const vscode = require("vscode");
 const { spawn } = require("child_process");
+const { StringDecoder } = require("string_decoder");
 const fs = require("fs");
 const path = require("path");
 
@@ -208,6 +209,7 @@ function runOne(backend, configPath, request, onDelta) {
     let emitted = false;
     let sawError = null;
     let buffer = "";
+    const decoder = new StringDecoder("utf8"); // chunk splits can cut multi-byte chars
     let stderr = "";
     let chain = Promise.resolve();
 
@@ -236,7 +238,7 @@ function runOne(backend, configPath, request, onDelta) {
       reject(err);
     });
     child.stdout.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
+      buffer += decoder.write(chunk);
       let idx;
       while ((idx = buffer.indexOf("\n")) >= 0) {
         handleLine(buffer.slice(0, idx));
@@ -244,9 +246,12 @@ function runOne(backend, configPath, request, onDelta) {
       }
     });
     child.stderr.on("data", (chunk) => {
-      stderr += chunk.toString("utf8");
+      if (stderr.length < 8192) {
+        stderr += chunk.toString("utf8").slice(0, 8192 - stderr.length);
+      }
     });
     child.on("close", async (code) => {
+      buffer += decoder.end();
       if (buffer.trim()) handleLine(buffer);
       await chain.catch(() => {});
       if (sawError) {
