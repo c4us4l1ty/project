@@ -85,11 +85,18 @@ type `Q: …`, save, answer appears. (Same PC daily? You may *optionally*
 drop a shortcut to `watch.bat` in your Startup folder yourself — visible
 and removable; the watcher itself never hides or installs anything.)
 
+**Quiet/background mode:** `watch-quiet.bat` runs the watcher with **no
+window at all** (`pythonw`), logging to `.watch.log` beside `chat.py`
+instead of a console; stop it with `stop-watch.bat` (drops a stop file) or
+Task Manager. It's a normal background process — visible in Task Manager
+like any app's — just nothing on your screen.
+
 **Want zero clicks after a one-time setup? (Windows)** Run
 `install-autostart.bat` once per PC (no admin). It creates a plainly-named
 Startup shortcut plus a tiny helper that waits for the pendrive — found by
 `chat.py` + `config.txt` at the same folder path on *any* drive letter —
-and starts the watcher minimized; after that, plugging in is all you do.
+and starts the **quiet** watcher; after that, plugging in is all you do.
+(Re-running it updates an older minimized-console helper to quiet mode.)
 Undo with `install-autostart.bat -Remove` or by deleting the shortcut
 (`Win+R` → `shell:startup`). This is the maximum automation Windows
 allows: setup is one-time, yours, visible and removable — nothing can
@@ -317,7 +324,7 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-81 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
+82 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
