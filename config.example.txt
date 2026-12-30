@@ -15,7 +15,7 @@
 #    then specific OpenRouter :free models, then NVIDIA models.
 #  Failures BEFORE any output (model gone, 429 rate-limit, timeout,
 #  empty response) automatically fall through to the next entry.
-#  Paste BOTH keys below (entries without a key are skipped):
+#  Paste the keys below (entries without a key are skipped):
 # ============================================================
 provider=free
 
@@ -24,10 +24,18 @@ provider=free
 # OPENROUTER_API_KEY + OPENROUTER_API_KEYS, NVIDIA_API_KEY +
 # NVIDIA_API_KEYS). Each entry tries account 1, then 2, then 3 --
 # when one account hits its free daily cap the next account takes over
-# automatically. (OpenRouter's cap is PER ACCOUNT, so 3 accounts ~ 3x quota.)
+# automatically. OpenRouter's current limits documentation says additional
+# accounts/API keys do NOT increase its global rate limits; this is fallback,
+# not a quota multiplier.
 openrouter_key=PASTE_OPENROUTER_ACCOUNT1_KEY_HERE
 openrouter_keys=PASTE_ACCOUNT2_KEY_HERE,PASTE_ACCOUNT3_KEY_HERE
 nvidia_key=PASTE_NVIDIA_KEY_HERE
+
+# Optional fast, direct-answer route for three OpenRouter keys + NVIDIA:
+# route=openrouter:particle-ai/particle-1:free,openrouter:nvidia/nemotron-3.5-lightning:free,nvidia:nvidia/nemotron-3.5-lightning-30b-a3b
+# reasoning=off       # OpenRouter: effort=none; NVIDIA NIM: enable_thinking=false
+# Use the pinned route above instead of provider=free when reasoning=off;
+# some other free models require reasoning and will reject that setting.
 
 # auto_free=true   # also discover today's OpenRouter :free models live
                    # (cached 24h in .free-models-cache.json next to this file;
@@ -58,6 +66,7 @@ nvidia_key=PASTE_NVIDIA_KEY_HERE
 # temperature=0.7
 # max_tokens=1024
 # max_turns=20        (0 = unlimited history)
+# reasoning=off       # optional OpenRouter/NVIDIA direct-answer mode
 # system_prompt=You are a helpful assistant. Answer concisely.
 
 # ============================================================
@@ -69,9 +78,10 @@ nvidia_key=PASTE_NVIDIA_KEY_HERE
 #    model=nvidia/nemotron-3.5-lightning:free   openrouter.ai/models)
 #    model=openai/gpt-4o-mini             (paid examples)
 #    -> key at https://openrouter.ai/keys
-#    FREE LIMITS: 20/min; 50/day if you've bought <$10 credits ever,
-#    else 1,000/day. FAILED attempts count toward the daily cap --
-#    that's why provider=free / openrouter/free goes first.
+#    FREE LIMITS: 20/min; 50/day below $10 lifetime credits,
+#    1,000/day at $10+ (the higher tier starts at $9 for rounding).
+#    FAILED attempts count toward the daily cap. Additional accounts/keys
+#    do not increase these global limits (see OpenRouter's limits docs).
 #
 #  provider=nvidia   (free for prototyping, ~40/min, no credits)
 #    model=nvidia/nemotron-3.5-lightning-30b-a3b

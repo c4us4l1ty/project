@@ -1,43 +1,32 @@
 #!/usr/bin/env python3
-"""Build pendrive-ai-chat.vsix.
+"""Build pendrive-ai-chat.vsix with vsce or a safe stdlib fallback."""
 
-Preferred path: `@vscode/vsce package` (the official VSCode packager)
-when it is available -- either `vsce` on PATH or via npx. That is the
-authoritative build: it validates package.json/manifest for real.
-
-Fallback path (no npx/node needed): hand-packed zip via stdlib
-zipfile -- a .vsix is just [Content_Types].xml + extension.vsixmanifest
-+ the extension folder under extension/.
-
-Either way, chat.py and chat.ps1 from the repo root are staged into
-vscode-extension/ first (bundled fallbacks inside the package; the
-installer normally points the extension at the pendrive copies).
-The staged copies are git-ignored and removed again after building.
-
-Usage:  python3 build-vsix.py     ->  ./pendrive-ai-chat.vsix
-Install: code --install-extension pendrive-ai-chat.vsix
-         (or run install.bat / install.sh, which handle this + the
-          pendrive pointer file for you)
-"""
-
+import fnmatch
 import json
 import os
 import shutil
 import subprocess
 import sys
 import zipfile
+from xml.sax.saxutils import escape
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EXT_DIR = os.path.join(ROOT, "vscode-extension")
 OUT = os.path.join(ROOT, "pendrive-ai-chat.vsix")
 STAGED = ("chat.py", "chat.ps1", "LICENSE")
-EXCLUDED_FROM_ZIP = {"test-extension.js", "pendrive-ai.json"}
+EXCLUDED_FROM_ZIP = {
+    "test-extension.js", "pendrive-ai.json", ".vscodeignore", ".gitignore",
+    "config.txt", ".env", ".DS_Store", ".free-models-cache.json",
+    ".watch.log", ".watch.log.old", ".watch.lock", ".watch-stop",
+}
+_STAGED_NAMES = set()
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="json" ContentType="application/json" />
   <Default Extension="js" ContentType="application/javascript" />
   <Default Extension="md" ContentType="text/markdown" />
+  <Default Extension="txt" ContentType="text/plain" />
   <Default Extension="py" ContentType="text/x-python" />
   <Default Extension="ps1" ContentType="application/octet-stream" />
   <Default Extension="vsixmanifest" ContentType="text/xml" />
@@ -64,15 +53,64 @@ MANIFEST_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 
 
 def stage_scripts():
+    """Stage bundled brains without ever overwriting a user's file."""
+    _STAGED_NAMES.clear()
     for name in STAGED:
-        shutil.copy2(os.path.join(ROOT, name), os.path.join(EXT_DIR, name))
+        source = os.path.join(ROOT, name)
+        destination = os.path.join(EXT_DIR, name)
+        if not os.path.isfile(source):
+            raise FileNotFoundError(f"cannot stage missing file: {source}")
+        if os.path.lexists(destination):
+            raise RuntimeError(
+                f"refusing to overwrite pre-existing staged file: {destination}. "
+                "Remove it or restore it before building."
+            )
+        shutil.copy2(source, destination)
+        _STAGED_NAMES.add(name)
 
 
 def unstage_scripts():
-    for name in STAGED:
+    for name in list(_STAGED_NAMES):
         staged = os.path.join(EXT_DIR, name)
-        if os.path.exists(staged):
+        try:
             os.remove(staged)
+        except FileNotFoundError:
+            pass
+    _STAGED_NAMES.clear()
+
+
+def _ignore_patterns():
+    patterns = []
+    ignore_file = os.path.join(EXT_DIR, ".vscodeignore")
+    try:
+        with open(ignore_file, encoding="utf-8-sig") as fh:
+            patterns = [line.strip() for line in fh if line.strip() and not line.startswith("#")]
+    except OSError:
+        pass
+    return patterns
+
+
+def _excluded(rel, patterns):
+    rel = rel.replace(os.sep, "/").lstrip("/")
+    parts = rel.split("/")
+    name = parts[-1]
+    if any(part in {"node_modules", ".git", ".vscode", "__pycache__"} for part in parts):
+        return True
+    if name in EXCLUDED_FROM_ZIP or name.endswith((".bak", ".pyc", ".pyo", ".tmp", ".vsix")):
+        return True
+    if name in {".env", "config.txt", "pendrive-ai.json"}:
+        return True
+    if name.startswith(".env.") or name.startswith(".watch."):
+        return True
+    for pattern in patterns:
+        if pattern.startswith("!"):
+            continue
+        pattern = pattern.lstrip("/")
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
+            return True
+        if pattern.endswith("/**") and (rel == pattern[:-3] or rel.startswith(pattern[:-3] + "/")):
+            return True
+    return False
 
 
 def build_with_vsce():
@@ -102,35 +140,58 @@ def build_with_vsce():
 def build_with_zipfile(version):
     if os.path.exists(OUT):
         os.remove(OUT)
+    patterns = _ignore_patterns()
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", CONTENT_TYPES)
-        zf.writestr("extension.vsixmanifest", MANIFEST_TEMPLATE.format(version=version))
-        for dirpath, _dirs, files in os.walk(EXT_DIR):
-            _dirs[:] = [d for d in _dirs if d not in ("node_modules", ".git")]
-            for name in files:
-                if name in EXCLUDED_FROM_ZIP or name == ".vscodeignore":
-                    continue
+        zf.writestr("extension.vsixmanifest", MANIFEST_TEMPLATE.format(version=escape(version)))
+        for dirpath, dirs, files in os.walk(EXT_DIR, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in {"node_modules", ".git", ".vscode", "__pycache__"})
+            for name in sorted(files):
                 full = os.path.join(dirpath, name)
-                arc = os.path.join("extension", os.path.relpath(full, EXT_DIR))
+                rel = os.path.relpath(full, EXT_DIR)
+                if os.path.islink(full) or _excluded(rel, patterns):
+                    continue
+                arc = "extension/" + rel.replace(os.sep, "/")
                 zf.write(full, arc)
     return True
 
 
 def verify():
+    """Fail closed on an incomplete, unsafe, or corrupt archive."""
+    def require(condition, message):
+        if not condition:
+            raise RuntimeError(f"VSIX verification failed: {message}")
+
     with zipfile.ZipFile(OUT) as zf:
         names = zf.namelist()
-        assert "extension/package.json" in names, names
-        assert "extension/extension.js" in names, names
-        assert "extension/chat.py" in names, "chat.py not bundled!"
-        assert zf.testzip() is None
+        required = {
+            "extension/package.json", "extension/extension.js",
+            "extension/chat.py", "extension/chat.ps1",
+        }
+        require(required.issubset(names), f"missing files: {sorted(required - set(names))}")
+        require(len(names) == len(set(names)), "duplicate archive paths")
+        require(
+            not any(
+                "\\" in name or name.startswith("/")
+                or ".." in name.split("/") for name in names
+            ),
+            "unsafe archive path",
+        )
+        require(
+            not any("node_modules" in name or "test-extension" in name for name in names),
+            "development files bundled",
+        )
+        require(zf.testzip() is None, "CRC verification failed")
     print(f"verified {OUT} ({os.path.getsize(OUT)} bytes)")
 
 
 def main():
     with open(os.path.join(EXT_DIR, "package.json"), encoding="utf-8") as fh:
         version = json.load(fh)["version"]
-    stage_scripts()
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("vscode-extension/package.json must contain a non-empty string version")
     try:
+        stage_scripts()
         if not build_with_vsce():
             print("building with stdlib zipfile (fallback)")
             build_with_zipfile(version)

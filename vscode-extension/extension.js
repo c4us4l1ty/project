@@ -40,18 +40,61 @@ const inflight = new Set(); // uri strings currently being answered
 // minimal Q:/A: parser (only needs: is there a pending question, and
 // what comment prefix did it use?)
 // ---------------------------------------------------------------------
+function markerBody(match) {
+  let body = match[3];
+  if (match[1] === "<!--") body = body.split("-->", 1)[0].trimEnd();
+  return body;
+}
+
+function htmlCommentBody(line) {
+  const stripped = line.trim();
+  if (!stripped.startsWith("<!--")) return null;
+  let body = stripped.slice(4);
+  const end = body.indexOf("-->");
+  const closed = end >= 0;
+  if (closed) body = body.slice(0, end);
+  if (body.startsWith(" ")) body = body.slice(1);
+  return { body, closed };
+}
+
+function stripCommentContinuation(line, prefix) {
+  if (!prefix) return line;
+  const token = prefix.trim();
+  const stripped = line.replace(/^\s+/, "");
+  if (!token || !stripped.startsWith(token)) return line;
+  let rest = stripped.slice(token.length);
+  if (rest.startsWith(" ")) rest = rest.slice(1);
+  return rest;
+}
+
 function parseTurns(text) {
   const turns = [];
   let current = null;
-  for (const line of text.split(/\r?\n/)) {
+  const source = text == null ? "" : String(text);
+  for (const line of source.split(/\r\n|\r|\n/)) {
     const m = MARKER_RE.exec(line);
     if (m) {
       const marker = m[2].toLowerCase();
       const role = ["q", "question", "you", "user"].includes(marker) ? "user" : "assistant";
-      current = { role, prefix: m[1] ? m[1] + " " : "", lines: [m[3]] };
+      const prefix = m[1] ? m[1] + " " : "";
+      const html = prefix.trim() === "<!--";
+      current = {
+        role, prefix, lines: [markerBody(m)], html,
+        htmlClosed: html && m[3].includes("-->"),
+      };
       turns.push(current);
     } else if (current) {
-      current.lines.push(line);
+      if (current.html) {
+        const comment = htmlCommentBody(line);
+        if (comment) {
+          current.lines.push(comment.body);
+          current.htmlClosed = comment.closed;
+        } else if (!current.htmlClosed) {
+          current.lines.push(line); // old unclosed HTML form
+        }
+      } else {
+        current.lines.push(stripCommentContinuation(line, current.prefix));
+      }
     }
   }
   return turns
@@ -77,9 +120,61 @@ function separatorFor(text, eol) {
   return eol + eol;
 }
 
-function formatAnswer(answer, prefix) {
-  if (!prefix) return answer;
-  return answer.split("\n").join("\n" + prefix);
+function commentSuffix(prefix) {
+  return prefix && prefix.trim() === "<!--" ? " -->" : "";
+}
+
+function neutralizeMarkerLines(text) {
+  return String(text == null ? "" : text)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((line) => (MARKER_RE.test(line) ? "\u200b" + line : line))
+    .join("\n");
+}
+
+function safeCommentText(value) {
+  // Replace maximal runs, not non-overlapping pairs (which can leave `--`).
+  return String(value == null ? "" : value).replace(/-{2,}/g, "- -");
+}
+
+function completeMarker(prefix, marker, value = "") {
+  const suffix = commentSuffix(prefix);
+  if (suffix) value = safeCommentText(value);
+  return `${prefix}${marker}: ${value}${suffix}`;
+}
+
+function openingAnswerMarker(prefix) {
+  return `${prefix}A: `;
+}
+
+function questionMarker(prefix, text, eol) {
+  const normalized = String(text == null ? "" : text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = neutralizeMarkerLines(normalized).split("\n");
+  const first = completeMarker(prefix, "Q", lines[0]);
+  if (lines.length === 1) return first;
+  const suffix = commentSuffix(prefix);
+  const rest = lines.slice(1).map((line) => {
+    const safe = suffix ? safeCommentText(line) : line;
+    return `${prefix}${safe}${suffix}`;
+  }).join(eol);
+  return first + eol + rest;
+}
+
+function formatAnswer(answer, prefix, eol = "\n", neutralize = true) {
+  const suffix = commentSuffix(prefix);
+  let normalized = String(answer == null ? "" : answer)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+  if (neutralize) normalized = neutralizeMarkerLines(normalized);
+  if (suffix) normalized = safeCommentText(normalized);
+  const trailingNewline = normalized.endsWith("\n");
+  const lines = normalized.split("\n");
+  if (trailingNewline) lines.pop(); // no phantom comment on a trailing EOL
+  const formatted = lines.map((line, index) =>
+    `${index > 0 && prefix ? prefix : ""}${line}${suffix}`
+  );
+  return formatted.join(eol) + (trailingNewline ? eol : "");
 }
 
 // ---------------------------------------------------------------------
@@ -87,7 +182,8 @@ function formatAnswer(answer, prefix) {
 // ---------------------------------------------------------------------
 function loadPointer() {
   try {
-    return JSON.parse(fs.readFileSync(path.join(__dirname, "pendrive-ai.json"), "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(path.join(__dirname, "pendrive-ai.json"), "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
   } catch {
     return {};
   }
@@ -163,7 +259,9 @@ function discoverPendriveDir() {
 
 function resolveConfigPath() {
   const setting = vscode.workspace.getConfiguration("pendriveAI").get("configPath", "");
-  if (setting && fs.existsSync(setting)) return setting;
+  // An explicit setting is never silently replaced by another config: the
+  // backend reports a missing/typo'd path instead of using the wrong key.
+  if (setting) return setting;
   const pointed = loadPointer().config || "";
   if (pointed && fs.existsSync(pointed)) return pointed;
   const disc = discoverPendriveDir();
@@ -175,7 +273,7 @@ function firstExisting(candidates) {
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
-  return candidates.find(Boolean) || "";
+  return "";
 }
 
 function resolveScript() {
@@ -280,96 +378,240 @@ function runOne(backend, configPath, request, onDelta) {
     try {
       child = spawn(backend.cmd, backend.argsFor(configPath), { windowsHide: true });
     } catch (e) {
+      if (!(e instanceof Error)) e = new Error(String(e));
       e.retryable = true;
+      e.emitted = false;
       reject(e);
       return;
     }
     let emitted = false;
+    let sawContent = false;
     let sawError = null;
+    let sawDone = false;
+    let protocolError = null;
+    let chainError = null;
     let buffer = "";
-    const decoder = new StringDecoder("utf8"); // chunk splits can cut multi-byte chars
     let stderr = "";
+    let settled = false;
+    let activityTimer = null;
+    const decoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     let chain = Promise.resolve();
 
+    const clearActivity = () => {
+      if (activityTimer) clearTimeout(activityTimer);
+      activityTimer = null;
+    };
+    const configuredTimeout = Number(
+      vscode.workspace.getConfiguration("pendriveAI").get("requestTimeout", 600)
+    );
+    const timeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0
+      ? Math.max(1000, configuredTimeout * 1000)
+      : 600000;
+    const armActivity = () => {
+      clearActivity();
+      activityTimer = setTimeout(() => {
+        const err = new Error(`backend produced no output for ${Math.round(timeoutMs / 1000)} seconds`);
+        err.retryable = !emitted;
+        err.emitted = emitted;
+        fail(err);
+        try { child.kill(); } catch {}
+      }, timeoutMs);
+    };
+    const fail = (err) => {
+      clearActivity();
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const succeed = () => {
+      clearActivity();
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
     const handleLine = (line) => {
+      if (settled) return;
       const trimmed = line.trim();
       if (!trimmed) return;
       let ev;
       try {
         ev = JSON.parse(trimmed);
       } catch {
+        if (!protocolError) protocolError = new Error("backend returned invalid JSONL output");
+        return;
+      }
+      if (!ev || typeof ev !== "object" || Array.isArray(ev)) {
+        if (!protocolError) protocolError = new Error("backend returned a non-object JSONL event");
         return;
       }
       if (ev.type === "delta") {
+        if (typeof ev.text !== "string") {
+          if (!protocolError) protocolError = new Error("backend delta has non-string text");
+          return;
+        }
         emitted = true;
-        const t = ev.text || "";
-        chain = chain.then(() => onDelta(t));
+        if (ev.text.trim()) sawContent = true;
+        chain = chain
+          .then(() => (chainError || settled ? undefined : onDelta(ev.text)))
+          .catch((err) => {
+            chainError = err instanceof Error ? err : new Error(String(err));
+          });
       } else if (ev.type === "error") {
         sawError = new Error(ev.message || "pendrive script error");
         sawError.emitted = emitted;
+        sawError.retryable = false;
+      } else if (ev.type === "done") {
+        sawDone = true;
+      } else if (!protocolError) {
+        protocolError = new Error(`backend returned unknown event type: ${ev.type}`);
+      }
+    };
+
+    const processBuffer = (final = false) => {
+      let start = 0;
+      for (let i = 0; i < buffer.length; i++) {
+        const char = buffer[i];
+        if (char !== "\n" && char !== "\r") continue;
+        if (char === "\r" && i + 1 === buffer.length && !final) break;
+        handleLine(buffer.slice(start, i));
+        if (char === "\r" && buffer[i + 1] === "\n") i++;
+        start = i + 1;
+        if (settled) {
+          buffer = "";
+          return;
+        }
+      }
+      buffer = buffer.slice(start);
+      if (final && buffer.trim()) {
+        handleLine(buffer);
+        buffer = "";
       }
     };
 
     child.on("error", (err) => {
+      if (settled) return;
+      if (!(err instanceof Error)) err = new Error(String(err));
       err.retryable = true;
       err.emitted = emitted;
-      reject(err);
+      fail(err);
     });
-    child.stdout.on("data", (chunk) => {
-      buffer += decoder.write(chunk);
-      let idx;
-      while ((idx = buffer.indexOf("\n")) >= 0) {
-        handleLine(buffer.slice(0, idx));
-        buffer = buffer.slice(idx + 1);
-      }
-    });
-    child.stderr.on("data", (chunk) => {
-      if (stderr.length < 8192) {
-        stderr += chunk.toString("utf8").slice(0, 8192 - stderr.length);
-      }
-    });
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => {
+        if (settled) return;
+        armActivity();
+        buffer += decoder.write(chunk);
+        processBuffer();
+        if (!settled && buffer.length > 2_000_000) {
+          const err = new Error("backend JSONL line exceeds the 2 MB safety limit");
+          err.retryable = false;
+          err.emitted = emitted;
+          fail(err);
+          try { child.kill(); } catch {}
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => {
+        if (settled) return;
+        armActivity();
+        stderr += stderrDecoder.write(chunk);
+        if (stderr.length > 8192) stderr = stderr.slice(-8192);
+      });
+    }
     child.on("close", async (code) => {
-      buffer += decoder.end();
-      if (buffer.trim()) handleLine(buffer);
-      await chain.catch(() => {});
-      if (sawError) {
-        reject(sawError);
-      } else if (code === 0) {
-        resolve();
-      } else if (emitted) {
-        // Partial answer arrived, then the stream died: surface an error
-        // (streamReplaceRange appends it to the partial text) instead of
-        // silently treating the truncated answer as complete.
-        const err = new Error(
-          `stream interrupted (exit code ${code})` + (stderr.trim() ? ": " + stderr.trim().slice(0, 200) : "")
-        );
-        err.emitted = true;
-        reject(err);
-      } else if (/can't open file|No such file|not found/i.test(stderr)) {
-        const err = new Error(
-          "Pendrive script not found at the installed path. Is the pendrive inserted " +
-            "(same drive letter as when you ran the installer)? If it moved, re-run " +
-            "install.bat / install.sh from the pendrive. Details: " + stderr.trim()
-        );
-        err.emitted = false;
-        reject(err);
-      } else {
-        const err = new Error(stderr.trim() || `pendrive script exited with code ${code}`);
-        err.retryable = true;
+      clearActivity();
+      if (settled) return;
+      try {
+        buffer += decoder.end();
+        processBuffer(true);
+        if (child.stderr) stderr += stderrDecoder.end();
+        await chain;
+        if (chainError) {
+          chainError.emitted = emitted;
+          chainError.retryable = false;
+          fail(chainError);
+          return;
+        }
+        if (sawError) {
+          fail(sawError);
+          return;
+        }
+        if (protocolError) {
+          protocolError.emitted = emitted;
+          protocolError.retryable = !emitted;
+          fail(protocolError);
+          return;
+        }
+        if (code === 0 && sawDone) {
+          if (!sawContent) {
+            const err = new Error("backend returned an empty response");
+            err.emitted = false;
+            err.retryable = true;
+            fail(err);
+          } else {
+            succeed();
+          }
+          return;
+        }
+        if (code === 0) {
+          const err = new Error("backend ended without a done/error event");
+          err.emitted = emitted;
+          err.retryable = !emitted;
+          fail(err);
+          return;
+        }
+        if (emitted) {
+          // Partial answer arrived, then the stream died: surface an error
+          // instead of silently treating a truncated answer as complete.
+          const err = new Error(
+            `stream interrupted (exit code ${code})` + (stderr.trim() ? ": " + stderr.trim().slice(0, 200) : "")
+          );
+          err.emitted = true;
+          err.retryable = false;
+          fail(err);
+        } else if (/can't open file|No such file|not found/i.test(stderr)) {
+          const err = new Error(
+            "Pendrive script not found at the installed path. Is the pendrive inserted " +
+              "(same drive letter as when you ran the installer)? If it moved, re-run " +
+              "install.bat / install.sh from the pendrive. Details: " + stderr.trim()
+          );
+          err.emitted = false;
+          err.retryable = true;
+          fail(err);
+        } else {
+          const err = new Error(stderr.trim() || `pendrive script exited with code ${code}`);
+          err.retryable = true;
+          err.emitted = false;
+          fail(err);
+        }
+      } catch (err) {
+        if (!(err instanceof Error)) err = new Error(String(err));
         err.emitted = emitted;
-        reject(err);
+        err.retryable = !emitted;
+        fail(err);
       }
     });
-    child.stdin.on("error", () => {});
-    child.stdin.write(JSON.stringify(request));
-    child.stdin.end();
+    try {
+      armActivity();
+      if (!child.stdin) throw new Error("backend stdin is unavailable");
+      child.stdin.on("error", () => {});
+      child.stdin.write(JSON.stringify(request));
+      child.stdin.end();
+    } catch (e) {
+      if (!(e instanceof Error)) e = new Error(String(e));
+      e.retryable = !emitted;
+      e.emitted = emitted;
+      fail(e);
+      try { child.kill(); } catch {}
+    }
   });
 }
 
 // ---------------------------------------------------------------------
 // streaming into the editor: progressively replace a range
 // ---------------------------------------------------------------------
-async function streamReplaceRange(editor, range, formatFn, run) {
+async function streamReplaceRange(editor, range, formatFn, run, options = {}) {
   let answer = "";
   let shown = "";
   let lastFlush = 0;
@@ -403,11 +645,31 @@ async function streamReplaceRange(editor, range, formatFn, run) {
     await run(onDelta);
     await flush(true);
   } catch (e) {
-    answer = answer ? answer + `\n\n(error: ${e.message})` : `(error: ${e.message})`;
-    await flush(true).catch(() => {});
+    if (!(e instanceof Error)) e = new Error(String(e));
+    if (options.restoreOnError) {
+      // Completion operates on source code, not a chat transcript.  Never
+      // replace the user's selection with an error message; restore it.
+      const original = options.originalText == null ? "" : String(options.originalText);
+      try {
+        const ok = await editor.edit(
+          (eb) => eb.replace(new vscode.Range(start, end), original),
+          { undoStopBefore: false, undoStopAfter: false }
+        );
+        if (ok) {
+          end = editor.document.positionAt(editor.document.offsetAt(start) + original.length);
+        }
+      } catch {}
+    } else {
+      answer = answer ? answer + `\n\n(error: ${e.message})` : `(error: ${e.message})`;
+      await flush(true).catch(() => {});
+      // Let askInEditor restore the next-question scaffold at the exact
+      // partial-answer boundary, even when the backend failed mid-stream.
+      e.partialEnd = end;
+      e.partialAnswer = answer;
+    }
     throw e;
   }
-  return answer;
+  return { answer, end };
 }
 
 // ---------------------------------------------------------------------
@@ -419,7 +681,8 @@ async function askInEditor(editor, question) {
   if (inflight.has(key)) return false;
   const isTextMode = question !== undefined;
   const fullText = doc.getText();
-  const pending = pendingTurn(fullText);
+  const turns = parseTurns(fullText);
+  const pending = turns.length && turns[turns.length - 1].role === "user" ? turns[turns.length - 1] : null;
   if (!isTextMode && !pending) {
     vscode.window.showInformationMessage(
       "Pendrive AI: no unanswered 'Q:' in this file. Add one like 'Q: your question?' " +
@@ -427,42 +690,57 @@ async function askInEditor(editor, question) {
     );
     return false;
   }
-  const prefix = isTextMode ? prefixForLanguage(doc.languageId) : pending.prefix;
-  const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-  let headInsert;
-  if (isTextMode) {
-    // A selected text containing lines like "A: ..." must not corrupt the
-    // file's Q:/A: structure when inserted as a question (zero-width guard,
-    // same technique as chat.py's neutralize_marker_lines).
-    const safeQ = question
-      .split("\n")
-      .map((l) => (MARKER_RE.test(l) ? "\u200b" + l : l))
-      .join("\n");
-    headInsert = separatorFor(fullText, eol) + `${prefix}Q: ${safeQ}${eol}${eol}${prefix}A: `;
-  } else {
-    headInsert = separatorFor(fullText, eol) + `${prefix}A: `;
+  const languagePrefix = prefixForLanguage(doc.languageId);
+  if (!isTextMode && !pending.prefix && languagePrefix) {
+    vscode.window.showErrorMessage(
+      `Pendrive AI: use '${languagePrefix.trim()} Q: ...' for the question in this code file; ` +
+      "a bare Q: is only valid in text/Markdown files."
+    );
+    return false;
   }
+  const prefix = isTextMode ? languagePrefix : pending.prefix;
+  const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
+  const headInsert = isTextMode
+    ? separatorFor(fullText, eol) + questionMarker(prefix, question, eol) + eol + eol + openingAnswerMarker(prefix)
+    : separatorFor(fullText, eol) + openingAnswerMarker(prefix);
   const eofPos = doc.positionAt(fullText.length);
 
   inflight.add(key);
+  let inserted = false;
+  const insertScaffold = async (position) => {
+    const ok = await editor.edit(
+      (eb) => eb.insert(position, `${eol}${eol}${completeMarker(prefix, "Q")}`),
+      { undoStopBefore: false, undoStopAfter: false }
+    );
+    if (!ok) throw new Error("could not add the next-question scaffold");
+  };
   try {
     const insertOk = await editor.edit((eb) => eb.insert(eofPos, headInsert), {
       undoStopBefore: false,
       undoStopAfter: false,
     });
     if (!insertOk) throw new Error("could not edit the document (is it read-only?)");
+    inserted = true;
     const regionStart = doc.positionAt(fullText.length + headInsert.length);
     const request = isTextMode
       ? { mode: "text", content: fullText, text: question }
       : { mode: "pending", content: fullText };
-    await streamReplaceRange(editor, new vscode.Range(regionStart, regionStart),
-      (a) => formatAnswer(a, prefix), (onDelta) => runRequest(request, onDelta));
-    // leave the next-question scaffold
-    const endPos = doc.positionAt(doc.offsetAt(regionStart) + doc.getText().slice(doc.offsetAt(regionStart)).length);
-    await editor.edit((eb) => eb.insert(endPos, `${eol}${eol}${prefix}Q: `), {
-      undoStopBefore: false,
-      undoStopAfter: false,
-    });
+    try {
+      const result = await streamReplaceRange(
+        editor,
+        new vscode.Range(regionStart, regionStart),
+        (a) => formatAnswer(a, prefix, eol),
+        (onDelta) => runRequest(request, onDelta)
+      );
+      await insertScaffold(result.end);
+    } catch (e) {
+      // streamReplaceRange has already appended the error (when possible).
+      // Restore Q: at the partial answer boundary, not at an unrelated EOF.
+      if (inserted && e.partialEnd) {
+        try { await insertScaffold(e.partialEnd); } catch {}
+      }
+      throw e;
+    }
     return true;
   } catch (e) {
     vscode.window.showErrorMessage(`Pendrive AI: ${e.message}`);
@@ -525,10 +803,13 @@ async function completeInEditor(editor) {
     selection: selText,
     codeAfter: fullText.slice(endOff),
   };
+  const eol = doc.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
   inflight.add(key);
   try {
     await streamReplaceRange(editor, new vscode.Range(sel.start, sel.end),
-      (a) => a, (onDelta) => runRequest(request, onDelta));
+      // Code completion must not receive chat's Q:/A: marker guards.
+      (a) => formatAnswer(a, "", eol, false), (onDelta) => runRequest(request, onDelta),
+      { restoreOnError: true, originalText: selText });
   } catch (e) {
     vscode.window.showErrorMessage(`Pendrive AI: ${e.message}`);
   } finally {
@@ -553,10 +834,14 @@ async function setConfig() {
   if (!pointer.powershellScript && fs.existsSync(path.join(__dirname, "chat.ps1"))) {
     pointer.powershellScript = path.join(__dirname, "chat.ps1");
   }
+  const pointerPath = path.join(__dirname, "pendrive-ai.json");
+  const temporaryPath = pointerPath + `.tmp-${process.pid}`;
   try {
-    fs.writeFileSync(path.join(__dirname, "pendrive-ai.json"), JSON.stringify(pointer, null, 2));
+    fs.writeFileSync(temporaryPath, JSON.stringify(pointer, null, 2), { mode: 0o600 });
+    fs.renameSync(temporaryPath, pointerPath);
     vscode.window.showInformationMessage(`Pendrive AI: config set to ${pointer.config}`);
   } catch (e) {
+    try { fs.unlinkSync(temporaryPath); } catch {}
     vscode.window.showErrorMessage(`Pendrive AI: could not save pointer (${e.message})`);
   }
 }

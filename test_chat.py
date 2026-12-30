@@ -15,6 +15,11 @@ import urllib.error
 import chat
 
 
+def read_text(path, encoding="utf-8"):
+    with open(path, encoding=encoding) as fh:
+        return fh.read()
+
+
 SAMPLE = """\
 # instructions are a preamble and must be ignored
 Q: What is 2 + 2?
@@ -102,6 +107,36 @@ class TestPayloads(unittest.TestCase):
         self.assertGreater(payload["max_tokens"], 0)
         self.assertTrue(all(m["role"] != "system" for m in payload["messages"]))
 
+    def test_reasoning_off_uses_provider_specific_payload(self):
+        messages = [{"role": "user", "content": "hi"}]
+        openrouter = chat.resolve_provider({
+            "provider": "openrouter", "api_key": "sk-test", "reasoning": "off",
+        })
+        payload = chat.build_openai_payload(openrouter, messages, False)
+        self.assertEqual(payload["reasoning"], {"effort": "none"})
+
+        nvidia = chat.resolve_provider({
+            "provider": "nvidia", "api_key": "nvapi-test", "reasoning": "off",
+        })
+        payload = chat.build_openai_payload(nvidia, messages, False)
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("reasoning", payload)
+
+    def test_reasoning_effort_and_default_are_explicit(self):
+        spec = chat.resolve_provider({
+            "provider": "openrouter", "api_key": "sk-test", "reasoning": "low",
+        })
+        payload = chat.build_openai_payload(spec, [], False)
+        self.assertEqual(payload["reasoning"], {"effort": "low"})
+        default = chat.resolve_provider({"provider": "openrouter", "api_key": "sk-test"})
+        self.assertNotIn("reasoning", chat.build_openai_payload(default, [], False))
+
+    def test_unsupported_reasoning_setting_fails_clearly(self):
+        with self.assertRaises(chat.UsageError):
+            chat.resolve_provider({"provider": "nvidia", "api_key": "nvapi-test", "reasoning": "low"})
+        with self.assertRaises(chat.UsageError):
+            chat.resolve_provider({"provider": "openai", "api_key": "sk-test", "reasoning": "off"})
+
 
 class TestConfig(unittest.TestCase):
     def test_parse_config_text(self):
@@ -111,6 +146,16 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg["provider"], "openrouter")
         self.assertEqual(cfg["api_key"], "sk-123")
         self.assertEqual(cfg["model"], "openai/gpt-4o-mini")
+
+    def test_utf16_config_is_read_with_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"\xff\xfe" + "provider=demo\nmodel=test\n".encode("utf-16-le"))
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                cfg = chat.load_config(path)
+            self.assertEqual(cfg["provider"], "demo")
+            self.assertEqual(cfg["model"], "test")
 
     def test_missing_key_is_friendly_error(self):
         with unittest.mock.patch.dict(os.environ, {}, clear=True):
@@ -252,6 +297,11 @@ class TestBugHuntFixes(unittest.TestCase):
         self.assertIn("a" * 100, body)
         self.assertIn("b" * 100, body)
 
+    def test_strip_fences_preserves_unfenced_indentation(self):
+        self.assertEqual("".join(chat.strip_code_fences(iter(["  x = 1\n"]))), "  x = 1\n")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["\n  x = 1"]))), "\n  x = 1")
+        self.assertEqual("".join(chat.strip_code_fences(iter(["`inline`"]))), "`inline`")
+
     def test_strip_fences_with_leading_blank_lines(self):
         self.assertEqual("".join(chat.strip_code_fences(iter(["\n\n```python\nx=1\n```"]))), "x=1\n")
         self.assertEqual("".join(chat.strip_code_fences(iter(["\n", "\n``", "`python\nx=1"]))), "x=1")
@@ -337,7 +387,10 @@ class TestBugHuntFixes(unittest.TestCase):
         spec.loader.exec_module(mod)
         with tempfile.TemporaryDirectory() as tmp:
             ext = os.path.join(tmp, "ext")
-            for rel in ("extension.js", "test-extension.js", "node_modules/junk.js"):
+            for rel in (
+                "extension.js", "test-extension.js", "node_modules/junk.js",
+                ".watch.log", ".env.local", ".free-models-cache.json",
+            ):
                 path = os.path.join(ext, rel)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w", encoding="utf-8") as fh:
@@ -353,6 +406,7 @@ class TestBugHuntFixes(unittest.TestCase):
         self.assertIn("extension/extension.js", names)
         self.assertFalse(any("node_modules" in n for n in names), names)
         self.assertFalse(any("test-extension" in n for n in names), names)
+        self.assertFalse(any(".watch" in n or ".env" in n or "free-models" in n for n in names), names)
 
 
 class TestFreeRouting(unittest.TestCase):
@@ -415,6 +469,19 @@ class TestFreeRouting(unittest.TestCase):
         self.assertTrue(specs)
         self.assertTrue(all(s["name"] == "nvidia" for s in specs))
         self.assertTrue(any("openrouter" in n and "skipped" in n for n in notes))
+
+    def test_three_openrouter_keys_plus_nvidia_fast_route(self):
+        specs, _ = self.resolve({
+            "route": "openrouter:particle-ai/particle-1:free,openrouter:nvidia/nemotron-3.5-lightning:free,nvidia:nvidia/nemotron-3.5-lightning-30b-a3b",
+            "openrouter_key": "or-one", "openrouter_keys": "or-two,or-three",
+            "nvidia_key": "nvapi-one", "reasoning": "off",
+        })
+        self.assertEqual(len(specs), 7)
+        self.assertEqual([s["account"] for s in specs[:3]], [1, 2, 3])
+        self.assertTrue(all(s["reasoning"] == "none" for s in specs))
+        self.assertEqual(specs[-1]["name"], "nvidia")
+        payload = chat.build_openai_payload(specs[-1], [], False)
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_route_missing_key_skipped_demo_survives(self):
         specs, notes = self.resolve({"route": "openrouter:openrouter/free,demo"})
@@ -1033,6 +1100,22 @@ class TestPipeMode(unittest.TestCase):
         self.assertIn("[demo mode", answer)
         self.assertIn("hi there", answer)
 
+    def test_pipe_preserves_leading_whitespace_before_content(self):
+        out = io.StringIO()
+        with unittest.mock.patch.object(
+            chat, "make_stream", return_value=iter(["  ", "\n", "answer"])
+        ):
+            rc = chat.run_pipe_mode(
+                {"mode": "pending", "content": "Q: hi"},
+                {"provider": "demo"}, None, None, out,
+            )
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(
+            "".join(event["text"] for event in events if event["type"] == "delta"),
+            "  \nanswer",
+        )
+
     def test_pipe_pending_without_question_is_error_event(self):
         rc, events = self.run_pipe({"mode": "pending", "content": "Q: done?\n\nA: yes.\n"})
         self.assertEqual(rc, 1)
@@ -1146,6 +1229,391 @@ class TestStreamingProviders(unittest.TestCase):
                 list(chat.stream_openai_compat(spec, [{"role": "user", "content": "hi"}]))
         self.assertIn("401", str(ctx.exception))
         self.assertIn("bad key", str(ctx.exception))
+
+
+
+class TestProductionHardening(unittest.TestCase):
+    """Regression tests for the adversarial production-hardening pass."""
+
+    def test_explicit_missing_config_is_an_error_not_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "typo.txt")
+            with unittest.mock.patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(chat.UsageError):
+                    chat.load_config(missing)
+
+    def test_placeholder_key_fails_locally_but_demo_still_works(self):
+        with self.assertRaises(chat.UsageError):
+            chat.resolve_provider({"provider": "openai", "api_key": "PASTE_YOUR_API_KEY_HERE"})
+        spec = chat.resolve_provider({"provider": "demo", "api_key": "PASTE_YOUR_API_KEY_HERE"})
+        self.assertEqual(spec["api_key"], "")
+
+    def test_valid_specific_key_overrides_stale_shared_placeholder(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            spec = chat.resolve_provider({
+                "provider": "openrouter",
+                "api_key": "PASTE_YOUR_API_KEY_HERE",
+                "openrouter_key": "sk-real",
+            })
+        self.assertEqual(spec["api_key"], "sk-real")
+
+    def test_legacy_provider_specific_key_is_used(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            specs, _ = chat.resolve_route({"provider": "openrouter", "openrouter_key": "sk-real"})
+        self.assertEqual(specs[0]["api_key"], "sk-real")
+
+    def test_route_cli_model_and_provider_overrides_win(self):
+        cfg = {"route": "openrouter:openrouter/free,demo", "openrouter_key": "k"}
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            specs, _ = chat.resolve_route(cfg, cli_model="override/model")
+            self.assertEqual(specs[0]["model"], "override/model")
+            specs, _ = chat.resolve_route(cfg, cli_provider="demo")
+            self.assertEqual([s["name"] for s in specs], ["demo"])
+
+    def test_anthropic_temperature_uses_its_api_maximum(self):
+        spec = chat.resolve_provider({"provider": "anthropic", "api_key": "x", "temperature": "1.5"})
+        self.assertEqual(spec["temperature"], 1.0)
+
+    def test_non_finite_watch_interval_is_normalized(self):
+        import math
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.object(chat.time, "sleep") as sleep:
+            rc = chat.run_watch({}, None, [tmp], interval=float("nan"), max_ticks=1,
+                                log=lambda message: None)
+        self.assertEqual(rc, 0)
+        self.assertTrue(math.isfinite(sleep.call_args[0][0]))
+
+    def test_pipe_rejects_non_object_and_non_string_fields(self):
+        for request in ([1, 2], {"mode": "pending", "content": 42}):
+            out = io.StringIO()
+            rc = chat.run_pipe_mode(request, {"provider": "demo"}, None, None, out)
+            self.assertEqual(rc, 1)
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            self.assertEqual(events[-1]["type"], "error")
+            self.assertNotIn("AttributeError", events[-1]["message"])
+
+    def test_sse_error_events_are_not_silent_empty_answers(self):
+        cases = [
+            ("openai", b'data: {"error":{"message":"bad quota","code":429}}\n', "429"),
+            ("anthropic", b'data: {"type":"error","error":{"message":"Overloaded"}}\n', "Overloaded"),
+        ]
+        for provider, payload, expected in cases:
+            spec = chat.resolve_provider({"provider": provider, "api_key": "x"})
+            with unittest.mock.patch.object(chat, "_request", return_value=io.BytesIO(payload)):
+                with self.assertRaises(chat.UsageError) as ctx:
+                    list(chat.make_stream(spec, [{"role": "user", "content": "hi"}]))
+            self.assertIn(expected, str(ctx.exception))
+
+    def test_pretty_json_and_multiline_sse_are_decoded(self):
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "x"})
+        pretty = io.BytesIO(b'{\n  "choices": [{"message": {"content": "pretty answer"}}]\n}\n')
+        with unittest.mock.patch.object(chat, "_request", return_value=pretty):
+            self.assertEqual("".join(chat.stream_openai_compat(spec, [])), "pretty answer")
+        sse = io.BytesIO(
+            b'data: {\n'
+            b'data:   "choices": [{"delta": {"content": "split answer"}}]\n'
+            b'data: }\n'
+            b'data: [DONE]\n'
+        )
+        with unittest.mock.patch.object(chat, "_request", return_value=sse):
+            self.assertEqual("".join(chat.stream_openai_compat(spec, [])), "split answer")
+
+    def test_malformed_sse_is_an_error(self):
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "x"})
+        with unittest.mock.patch.object(chat, "_request", return_value=io.BytesIO(b"data: not-json\n")):
+            with self.assertRaises(chat.UsageError):
+                list(chat.stream_openai_compat(spec, []))
+
+    def test_single_line_fences_do_not_drop_code(self):
+        for chunks, expected in [
+            (["```x=1```"], "x=1"),
+            (["```python x=1"], "x=1"),
+            (["```x=1```\n"], "x=1"),
+        ]:
+            self.assertEqual("".join(chat.strip_code_fences(iter(chunks))), expected)
+
+    def test_single_oversized_turn_is_bounded(self):
+        spec = chat.resolve_provider({"provider": "demo", "max_turns": "0"})
+        messages = chat.build_messages([{"role": "user", "text": "x" * 200000}], spec)
+        self.assertLessEqual(len(messages[0]["content"]), chat.MAX_HISTORY_CHARS)
+        self.assertIn("truncated", messages[0]["content"])
+
+    def test_multiline_error_keeps_python_valid_and_scaffold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# Q: hi\n")
+
+            def boom():
+                yield "partial"
+                raise chat.UsageError("all failed:\n  - first\n  - second")
+
+            with self.assertRaises(chat.UsageError):
+                chat.answer_into_file(path, "\n# A: ", boom, "\n", "# ")
+            content = read_text(path)
+            compile(content, path, "exec")
+            self.assertTrue(content.rstrip().endswith("Q:"))
+            self.assertIsNone(chat.pending_turn(chat.parse_turns(content)))
+
+    def test_keyboard_interrupt_returns_130_and_restores_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# Q: hi\n")
+
+            def interrupted(spec, messages):
+                yield "partial"
+                raise KeyboardInterrupt()
+
+            with unittest.mock.patch.object(chat, "stream_demo", interrupted):
+                rc = chat.main(["--demo", path])
+            self.assertEqual(rc, 130)
+            content = read_text(path)
+            compile(content, path, "exec")
+            self.assertTrue(content.rstrip().endswith("Q:"))
+
+    def test_html_markers_are_closed_and_markup_is_not_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "page.html")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("<!-- Q: hello? --> <p>same-line markup</p>\n<p>markup stays here</p>\n")
+            self.assertEqual(chat.pending_question(chat.parse_turns(read_text(path))), "hello?")
+            self.assertEqual(chat.main(["--demo", path]), 0)
+            content = read_text(path)
+            self.assertEqual(content.count("<!--"), content.count("-->"))
+            turns = chat.parse_turns(content)
+            self.assertEqual([t["role"] for t in turns], ["user", "assistant"])
+            self.assertNotIn("<p>markup", turns[0]["text"])
+            self.assertNotIn("same-line markup", turns[0]["text"])
+
+    def test_html_error_cannot_leave_an_unclosed_comment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "page.html")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("<!-- Q: hi -->\n")
+
+            def boom():
+                raise RuntimeError("bad\nQ: fake")
+
+            with self.assertRaises(RuntimeError):
+                chat.answer_into_file(path, "\n<!-- A: ", boom, "\n", "<!-- ")
+            content = read_text(path)
+            self.assertEqual(content.count("<!--"), content.count("-->"))
+            self.assertIsNone(chat.pending_turn(chat.parse_turns(content)))
+
+    def test_multiline_text_question_stays_commented_and_neutralized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            rc = chat.main(["--demo", "--text", "first\nQ: injected\nthird", path])
+            self.assertEqual(rc, 0)
+            content = read_text(path)
+            compile(content, path, "exec")
+            self.assertIn("\u200bQ: injected", content)
+
+    def test_crlf_answer_stream_uses_crlf(self):
+        output = "".join(chat.prefix_stream(iter(["a\nb"]), "# ", "\r\n"))
+        self.assertNotIn("\n", output.replace("\r\n", ""))
+
+    def test_completion_does_not_neutralize_code_markers(self):
+        out = io.StringIO()
+        request = {"mode": "complete", "instruction": "return code", "codeBefore": "", "selection": "", "codeAfter": ""}
+        with unittest.mock.patch.object(
+            chat, "make_stream", return_value=iter(["Q: this is code\rA: also code\r"])
+        ):
+            rc = chat.run_pipe_mode(request, {"provider": "demo"}, None, None, out)
+        self.assertEqual(rc, 0)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        deltas = [event["text"] for event in events if event["type"] == "delta"]
+        self.assertEqual("".join(deltas), "Q: this is code\nA: also code\n")
+        self.assertNotIn("\u200b", "".join(deltas))
+
+    def test_unbounded_leading_whitespace_is_rejected(self):
+        out = io.StringIO()
+        with unittest.mock.patch.object(chat, "make_stream", return_value=iter([" " * 5000])):
+            rc = chat.run_pipe_mode(
+                {"mode": "pending", "content": "Q: hi"},
+                {"provider": "demo"}, None, None, out,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("only whitespace", out.getvalue())
+
+    def test_empty_pipe_response_is_an_error(self):
+        out = io.StringIO()
+        with unittest.mock.patch.object(chat, "make_stream", return_value=iter(["  \n "])):
+            rc = chat.run_pipe_mode({"mode": "pending", "content": "Q: hi"},
+                                    {"provider": "demo"}, None, None, out)
+        self.assertEqual(rc, 1)
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("empty response", events[-1]["message"])
+
+    def test_free_model_parser_tolerates_malformed_payloads(self):
+        self.assertEqual(chat.parse_openrouter_free_models({"data": {}}), [])
+        self.assertEqual(chat.parse_openrouter_free_models({"data": [None, {"id": "x:free", "context_length": "bad"}]}), [])
+
+    def test_watch_lock_is_released_when_startup_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = os.path.join(tmp, ".watch.lock")
+
+            def bad_log(message):
+                raise RuntimeError("log failed")
+
+            with self.assertRaises(RuntimeError):
+                chat.run_watch({}, None, [tmp], lock_file=lock, log=bad_log)
+            self.assertFalse(os.path.exists(lock))
+
+
+
+class TestEncodingAndProtocolEdges(unittest.TestCase):
+    def test_code_filename_comment_defaults(self):
+        self.assertEqual(chat.default_comment_prefix("Dockerfile"), "# ")
+        self.assertEqual(chat.default_comment_prefix("Makefile"), "# ")
+        self.assertEqual(chat.default_comment_prefix("script.ps1"), "# ")
+        self.assertEqual(chat.default_comment_prefix("source.cxx"), "// ")
+        self.assertEqual(chat.default_comment_prefix("notes"), "")
+
+    def test_bare_question_in_code_is_rejected_without_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            original = "Q: hello\n"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(original)
+            errors = io.StringIO()
+            with unittest.mock.patch("sys.stderr", errors):
+                self.assertEqual(chat.main(["--demo", path]), 1)
+            self.assertIn("# Q:", errors.getvalue())
+            self.assertEqual(read_text(path), original)
+
+    def test_cp1252_file_is_appended_in_same_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            original = "Q: café?\n".encode("cp1252")
+            with open(path, "wb") as fh:
+                fh.write(original)
+            self.assertEqual(chat.main(["--demo", path]), 0)
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            self.assertTrue(raw.startswith(original))
+            self.assertIn("café", raw.decode("cp1252"))
+            self.assertNotIn("\ufffd", raw.decode("cp1252"))
+
+    def test_unencodable_answer_is_an_error_not_silent_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"Q: hello\n")
+
+            def answer():
+                yield "emoji: \U0001f600"
+
+            with self.assertRaises(chat.UsageError):
+                chat.answer_into_file(path, "\nA: ", answer, "\n", "", "cp1252")
+            with open(path, "rb") as fh:
+                raw = fh.read()
+            self.assertIn(b"not supported", raw)
+            self.assertNotIn(b"emoji:", raw)
+
+    def test_file_read_has_a_bounded_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "large.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"123456")
+            with self.assertRaises(chat.UsageError):
+                chat.read_text_file(path, max_bytes=4)
+
+    def test_invalid_legacy_bytes_are_rejected_not_replaced(self):
+        with self.assertRaises(UnicodeDecodeError):
+            chat._decode_file_bytes(b"Q: invalid\n\x81")
+
+    def test_utf16_file_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "wb") as fh:
+                fh.write(b"\xff\xfe" + "Q: hello?\n".encode("utf-16-le"))
+            self.assertEqual(chat.main(["--demo", path]), 0)
+            content, encoding = chat.read_text_file(path)
+            self.assertEqual(encoding, "utf-16-le")
+            self.assertIn("A: [demo mode", content)
+            self.assertEqual([t["role"] for t in chat.parse_turns(content)], ["user", "assistant"])
+
+    def test_cr_only_sse_and_split_utf8(self):
+        spec = chat.resolve_provider({"provider": "openai", "api_key": "x"})
+        payload = b'data: {"choices":[{"delta":{"content":"a"}}]}\rdata: [DONE]\r'
+        with unittest.mock.patch.object(chat, "_request", return_value=io.BytesIO(payload)):
+            self.assertEqual("".join(chat.stream_openai_compat(spec, [])), "a")
+        data = 'data: {"choices":[{"delta":{"content":"नमस्ते"}}]}\n'.encode("utf-8")
+        cut = data.index("न".encode("utf-8")) + 1
+
+        class Chunks:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def __iter__(self):
+                return iter([data[:cut], data[cut:]])
+
+        with unittest.mock.patch.object(chat, "_request", return_value=Chunks()):
+            self.assertEqual("".join(chat.stream_openai_compat(spec, [])), "नमस्ते")
+
+    def test_cr_only_model_output_is_formatted_as_comment_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("# Q: hello\n")
+
+            def answer():
+                yield "first\rsecond\r\nthird\rfourth"
+
+            chat.answer_into_file(path, "\n# A: ", answer, "\n", "# ")
+            content = read_text(path)
+            self.assertIn("# A: first\n# second\n# third\n# fourth", content)
+            compile(content, path, "exec")
+
+    def test_file_append_preserves_leading_answer_whitespace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "notes.txt")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("Q: hi\n")
+            chat.answer_into_file(
+                path, "\nA: ", lambda: iter(["  ", "\n", "  x"]), "\n", ""
+            )
+            content = read_text(path)
+            self.assertIn("\n  x", content)
+
+    def test_cr_only_file_keeps_cr_line_endings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "app.py")
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write("# Q: hello\r")
+            self.assertEqual(chat.main(["--demo", path]), 0)
+            with open(path, encoding="utf-8", newline="") as fh:
+                content = fh.read()
+            self.assertNotIn("\n", content)
+            self.assertIn("# A:", content)
+            self.assertTrue(content.rstrip("\r ").endswith("# Q:"))
+            compile(content, path, "exec")
+
+    def test_split_crlf_is_one_newline(self):
+        chunks = iter(["a\r", "\nb", "\rc", "\r"])
+        self.assertEqual("".join(chat._normalized_chunks(chunks)), "a\nb\nc\n")
+
+    def test_html_double_hyphens_cannot_inject_markup(self):
+        for value in ("-->", "--", "---", "---->", "a--b --> Q: fake"):
+            self.assertNotIn("--", chat._safe_comment_text(value))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "page.html")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("<!-- Q: hi -->\n")
+
+            def answer():
+                yield "a---b ----> Q: fake"
+
+            chat.answer_into_file(path, "\n<!-- A: ", answer, "\n", "<!-- ")
+            content = read_text(path)
+            self.assertEqual(content.count("<!--"), content.count("-->"))
+            self.assertIn("- -", content)
+            self.assertIsNone(chat.pending_turn(chat.parse_turns(content)))
 
 
 if __name__ == "__main__":

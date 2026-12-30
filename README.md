@@ -237,6 +237,23 @@ nvidia_key=nvapi-...
 auto_free=true        # optional, python only
 ```
 
+For a faster direct-answer candidate route, pin models that support disabling
+reasoning instead of using the random `openrouter/free` router:
+
+```ini
+route=openrouter:particle-ai/particle-1:free,openrouter:nvidia/nemotron-3.5-lightning:free,nvidia:nvidia/nemotron-3.5-lightning-30b-a3b
+openrouter_key=sk-or-key-1
+openrouter_keys=sk-or-key-2,sk-or-key-3
+nvidia_key=nvapi-...
+reasoning=off
+```
+
+`reasoning=off` maps to OpenRouter's `reasoning.effort=none` and NVIDIA NIM's
+`chat_template_kwargs.enable_thinking=false`. It is opt-in; omit it for the
+original behavior. Test the route with your own keys: free availability,
+rate limits, and response speed change. See [SETUP.md](SETUP.md) for the
+exFAT pendrive and Windows/Linux start commands.
+
 `provider=free` uses a built-in chain: OpenRouter's `openrouter/free`
 router first (OpenRouter itself picks a working free model), then
 specific `:free` models, then NVIDIA models (separate infra/quota).
@@ -250,14 +267,15 @@ never sent to the wrong provider.
 **Multiple accounts per provider:** `<provider>_key=` is account 1;
 add `<provider>_keys=k2,k3` (or the `<PROVIDER>_API_KEYS` env var) for
 accounts 2, 3, … Each route entry is tried against account 1, then 2,
-then 3. Because OpenRouter's free daily cap is *per account*, three
-accounts ≈ triple the daily free quota — when account 1 hits its cap
-(HTTP 429), a dead key (401/403) or a negative balance (402), the next
-account takes over automatically, and that account's remaining
-entries are skipped instead of burning more attempts. Errors label
-the account (`OpenRouter account 2 (…)`). Works for every provider
-(`nvidia_keys=`, `openai_keys=`, …) and in plain single-provider mode
-too (`provider=openrouter` + `openrouter_keys=…`, no `route=` needed).
+then 3. When account 1 hits its cap (HTTP 429), a dead key (401/403) or a
+negative balance (402), the next account takes over automatically, and that
+account's remaining entries are skipped instead of burning more attempts.
+Errors label the account (`OpenRouter account 2 (…)`). Works for every
+provider (`nvidia_keys=`, `openai_keys=`, …) and in plain single-provider
+mode too (`provider=openrouter` + `openrouter_keys=…`, no `route=` needed).
+OpenRouter's current limits documentation says additional accounts/API keys
+do **not** increase its global rate limits; these keys are fallback accounts,
+not a quota multiplier.
 
 **Fallback policy (worst-case first):**
 - Failure *before* any output — model removed (404), rate-limited
@@ -277,9 +295,10 @@ too (`provider=openrouter` + `openrouter_keys=…`, no `route=` needed).
   overrides), so a hanging endpoint can't stall the chain for long.
 
 **Worth knowing:** OpenRouter free limits are 20/min and **50/day**
-(1,000/day after buying ≥$10 credits once) — and *failed attempts
-count* toward the daily cap, which is why the server-side router goes
-first. `auto_free=true` discovers today's `:free` chat models from
+below $10 lifetime credits (1,000/day at $10+, with the higher tier starting
+at $9 to absorb rounding/top-up fees) — and *failed attempts count* toward
+the daily cap. Additional accounts/API keys do not increase these global
+limits. `auto_free=true` discovers today's `:free` chat models from
 OpenRouter's public `/models` API (cached 24h in
 `.free-models-cache.json` beside `config.txt`; stale cache is served
 during outages, static chain if discovery fails entirely). The
@@ -293,6 +312,7 @@ an offline last resort instead of an error.
 - `pendriveAI.configPath` — override config location (e.g. drive letter changed)
 - `pendriveAI.pythonPath` — force a Python 3 binary
 - `pendriveAI.usePowerShellFallback` — Windows: use `chat.ps1` if Python missing
+- `pendriveAI.requestTimeout` — backend inactivity timeout in seconds (default `600`); a hung request is terminated and reported
 
 Commands: `Pendrive AI: Ask`, `Pendrive AI: Ask About Selected Text`,
 `Pendrive AI: Complete Code at Cursor / Selection`,
@@ -338,26 +358,27 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-98 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
-history building, per-provider payloads, config/env resolution, end-to-end
+The stdlib unittest suite runs without network access: Q/A parsing (incl.
+`# Q:`/`// Q:` comment markers), history building, per-provider payloads,
+config/env resolution (including BOM/legacy encodings), end-to-end
 demo mode, comment-aware appends (answers in `.py` files stay valid Python),
 free-route parsing/resolution, OpenRouter free-model discovery + caching,
 routed-stream fallback semantics (pre-token retry, empty fall-through,
 mid-stream propagation, all-fail aggregation, multi-account key
 expansion and the account circuit breaker, zero-install watcher
 roots/filtering and its save→answer loop, watcher single-instance
-lock + log rotation, Latin-1 fallback, numeric-config hardening,
-stream content coercion, vsix fallback pruning),
+lock + log rotation, CP1252/UTF-16 handling, numeric-config hardening,
+stream content coercion, CR/LF handling, HTML comment safety, and VSIX pruning),
 the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
 mode, and both SSE streaming parsers against a mocked HTTP layer.
 
-**Everything Windows-shaped is tested from Linux** (this repo was built on
-Linux; there is no Windows/VSCode/PyCharm/PowerShell in the dev sandbox, and
-the sandbox network can't fetch Microsoft's PowerShell binaries):
+The cross-platform checks run from Linux; Windows/VSCode/PyCharm/PowerShell
+itself is not available in the dev sandbox, so the Windows fallback still
+needs a first-run smoke test:
 - **Extension**: `node vscode-extension/test-extension.js` runs the *real*
   `extension.js` against a fake VSCode host (documents/edits/save events)
-  while it spawns the real `chat.py --pipe` — ask, on-save, selection,
-  completion, and settings all asserted.
+  while it spawns the real `chat.py --pipe` — 18 scenarios covering ask,
+  on-save, selection, completion, HTML, encoding, timeout, and failure recovery.
 - **`.vsix`**: built and validated with the official `@vscode/vsce`
   packager (`python3 build-vsix.py`, stdlib-zip fallback).
 - **Installers**: `install.sh` run end-to-end in a sandboxed HOME (VSCode
