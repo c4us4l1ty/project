@@ -350,12 +350,47 @@ def discover_openrouter_free(cfg):
     return ids
 
 
+def provider_keys(cfg, name):
+    """All API keys configured for provider `name`, in account order.
+
+    Sources, in order: <provider>_key= (account 1), <provider>_keys=
+    (comma-separated, accounts 2..n), then the env vars
+    <PROVIDER>_API_KEY and <PROVIDER>_API_KEYS. Duplicates removed.
+    The shared api_key= is deliberately NOT included here; callers
+    decide when it may be used (single-entry routes only)."""
+    keys = []
+
+    def add(value):
+        value = (value or "").strip()
+        if value and value not in keys:
+            keys.append(value)
+
+    add(cfg.get(f"{name}_key"))
+    for part in (cfg.get(f"{name}_keys") or "").split(","):
+        add(part)
+    env_key = PROVIDERS.get(name, {}).get("env_key")
+    if env_key:
+        add(os.environ.get(env_key))
+        for part in (os.environ.get(env_key + "S") or "").split(","):
+            add(part)
+    return keys
+
+
+def spec_label(spec):
+    """'OpenRouter account 2 (z-ai/glm-5.3:free)'-style label for errors/logs."""
+    account = spec.get("account")
+    who = f"{spec['label']} account {account}" if account else spec["label"]
+    return f"{who} ({spec['model']})"
+
+
 def resolve_route(cfg, cli_provider=None, cli_model=None):
     """Resolve the ordered list of provider specs to try.
 
     Returns (specs, notes): specs is non-empty; notes describes skipped
     entries (unknown provider, missing key). Without route/free config
-    this is exactly the legacy single-provider behaviour."""
+    this is the legacy single-provider behaviour -- except that several
+    keys for that provider (<provider>_keys=...) expand to one spec per
+    account, tried in order."""
     notes = []
     raw_route = (cfg.get("route") or "").strip()
     eff = (cli_provider or cfg.get("provider") or "").strip().lower()
@@ -370,6 +405,20 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
             if discovered:
                 entries = [("openrouter", m) for m in discovered] + entries
     if not entries:
+        legacy_name = PROVIDER_ALIASES.get(eff, eff) or "openrouter"
+        legacy_keys = provider_keys(cfg, legacy_name) if legacy_name in PROVIDERS else []
+        if len(legacy_keys) > 1:
+            specs = []
+            for idx, key in enumerate(legacy_keys):
+                sub = dict(cfg)
+                sub["api_key"] = key
+                spec = resolve_provider(sub, cli_provider, cli_model)
+                spec["account"] = idx + 1
+                specs.append(spec)
+            if not cfg.get("timeout"):
+                for spec in specs:
+                    spec["timeout"] = 60  # failover chain: fail fast per account
+            return specs, notes
         return [resolve_provider(cfg, cli_provider, cli_model)], notes
 
     # Expand bare "free" entries inside an explicit route.
@@ -391,25 +440,43 @@ def resolve_route(cfg, cli_provider=None, cli_model=None):
         if name not in PROVIDERS:
             notes.append(f"route: unknown provider {prov!r} skipped")
             continue
-        sub = dict(cfg)
-        specific = (cfg.get(f"{name}_key") or "").strip()
-        # Multi-entry routes need per-provider keys (<provider>_key= or the
-        # provider's env var). A single shared api_key is only honoured for
-        # single-entry routes, so a key is never sent to the wrong provider.
-        if len(uniq) > 1:
-            sub["api_key"] = specific
-        elif specific:
-            sub["api_key"] = specific
-        try:
-            spec = resolve_provider(sub, name, model)
-        except UsageError as e:
+        # Account keys for this provider, in order (<provider>_key= is
+        # account 1, <provider>_keys=a,b,c adds accounts 2..n; env vars
+        # work too). Each route entry is tried against every account in
+        # turn, so one account's quota/key problem fails over to the next
+        # account. A single shared api_key is only honoured when the
+        # route has one entry and no per-provider keys, so a key is never
+        # sent to the wrong provider.
+        keys = provider_keys(cfg, name)
+        if not keys and len(uniq) == 1:
+            shared = (cfg.get("api_key") or "").strip()
+            if shared:
+                keys = [shared]
+        if not keys and name not in ("demo", "ollama"):
             notes.append(
-                f"route: {name}:{model or 'default model'} skipped ({str(e).splitlines()[0]})"
+                f"route: {name}:{model or 'default model'} skipped "
+                f"(No API key found for {PROVIDERS[name]['label']}. Set "
+                f"{name}_key=/ {name}_keys= in config.txt or the "
+                f"{PROVIDERS[name].get('env_key')} environment variable.)"
             )
             continue
-        if len(uniq) > 1 and not cfg.get("timeout"):
-            spec["timeout"] = 60  # fail fast per entry; the chain is the safety net
-        specs.append(spec)
+        if not keys:
+            keys = [""]
+        for idx, key in enumerate(keys):
+            sub = dict(cfg)
+            sub["api_key"] = key
+            try:
+                spec = resolve_provider(sub, name, model)
+            except UsageError as e:
+                notes.append(
+                    f"route: {name}:{model or 'default model'} skipped ({str(e).splitlines()[0]})"
+                )
+                continue
+            if len(keys) > 1:
+                spec["account"] = idx + 1
+            if (len(uniq) > 1 or len(keys) > 1) and not cfg.get("timeout"):
+                spec["timeout"] = 60  # fail fast per entry; the chain is the safety net
+            specs.append(spec)
     if not specs:
         raise UsageError(
             "route: no usable provider/model entries.\n"
@@ -430,10 +497,31 @@ def routed_stream(specs, messages_factory, notes=()):
     - Failure AFTER real content streamed -> raised as-is; retrying
       would corrupt the partial answer already shown/written.
     - Every entry failing -> one UsageError summarising each attempt.
+    - Account/provider circuit breaker: an HTTP 401/402/403/429 means
+      that ACCOUNT is out (bad key, quota exhausted) -- its remaining
+      entries are skipped instantly instead of burning a quota-counted
+      attempt each. "Could not reach" (DNS/connection/TLS; not a
+      timeout) means the PROVIDER host is down -- skip its remaining
+      entries (all accounts) and move on.
     The winning spec gets spec["used"] = True.
     """
     failures = [f"skipped: {n}" for n in notes]
+    dead_accounts = {}   # (provider, api_key) -> first error line
+    dead_providers = {}  # provider name -> first error line
     for spec in specs:
+        account_id = (spec["name"], spec.get("api_key") or "")
+        if spec["name"] in dead_providers:
+            failures.append(
+                f"{spec_label(spec)}: skipped (provider unreachable: "
+                f"{dead_providers[spec['name']]})"
+            )
+            continue
+        if account_id in dead_accounts:
+            failures.append(
+                f"{spec_label(spec)}: skipped (same account already "
+                f"failed: {dead_accounts[account_id]})"
+            )
+            continue
         produced = False
         held = []
         try:
@@ -449,12 +537,17 @@ def routed_stream(specs, messages_factory, notes=()):
         except UsageError as e:
             if produced:
                 raise
-            failures.append(f"{spec['label']} ({spec['model']}): {e}")
+            msg = str(e)
+            if any(code in msg for code in ("HTTP 401", "HTTP 402", "HTTP 403", "HTTP 429")):
+                dead_accounts[account_id] = msg.splitlines()[0]
+            elif "Could not reach" in msg and "timed out" not in msg:
+                dead_providers[spec["name"]] = msg.splitlines()[0]
+            failures.append(f"{spec_label(spec)}: {e}")
             continue
         if produced:
             spec["used"] = True
             return
-        failures.append(f"{spec['label']} ({spec['model']}): empty response")
+        failures.append(f"{spec_label(spec)}: empty response")
     raise UsageError(
         "All route entries failed:\n" + "\n".join(f"  - {f}" for f in failures)
     )
@@ -953,7 +1046,7 @@ def main(argv=None):
     def used_label():
         used = next((s for s in specs if s.get("used")), spec)
         suffix = f" (route of {len(specs)}, first success)" if len(specs) > 1 else ""
-        return f"{used['label']} ({used['model']}){suffix}"
+        return f"{spec_label(used)}{suffix}"
 
     # --- mode 1: --text QUESTION [FILE] -----------------------------------
     if args.text is not None:
