@@ -87,7 +87,7 @@ Just plug in and work. New PC? Run `install-autostart.bat` (Windows) / `sh insta
 | Two answers appended | Two watchers running at once — the lock should refuse the second; stop extras with `stop-watch.bat` and start one. |
 | Answer vanished after I saved again | Your editor's buffer overwrote the file. Just save again — the watcher will re-answer (the `Q:` is still there). |
 | Works on one PC, not another | Per-PC one-time setup missing there (Step 6), or pendrive folder moved/renamed → re-run `install-autostart.bat` / `install.bat` from its new home. |
-| VSCode extension not triggering | Re-run `install.bat` (drive letters change), reload VSCode window once. |
+| VSCode extension not triggering | The extension auto-discovers the stick after drive-letter changes; if it still fails, re-run `install.bat` / `sh install.sh` and reload the VSCode window once. Keys always live in `config.txt` on the pendrive — never re-enter them per PC. |
 | "No API key" / account errors in file | That account is out (cap/key) — the chain already moved on; if *all* failed, the file shows each attempt. Check keys in `config.txt`. |
 | No Python on this Windows box | Use `watch.ps1` (visible) or `chat.ps1` instead of the `.bat` Python launchers — zero install either way. |
 | I moved/renamed the folder on the stick | Re-run `install-autostart.bat` / `sh install-autostart.sh` (and `install.bat` for VSCode) from the new location so paths match. |

@@ -41,7 +41,11 @@ install per machine; after that, just keep the pendrive plugged in.
 2. Copy `config.example.txt` → `config.txt`, paste your API key, set `provider=` + `model=`.
 3. Run `install.bat` (Windows) or `sh install.sh` (Linux/macOS).
    It copies the extension into VSCode and writes a pointer file with the
-   pendrive's absolute paths (drive letters change — re-run it if the stick moves).
+   pendrive's absolute paths. If the stick later appears under a different
+   drive letter / mount point, the extension **auto-discovers** it by
+   scanning drives/mounts for `chat.py` + `config.txt` — your keys always
+   travel in `config.txt` on the stick, so no reinstall or manual
+   "Set Config" is needed per plug-in.
 4. In VSCode: *Ctrl+Shift+P → "Developer: Reload Window"* (once).
 5. Open **any** file anywhere, type `Q: your question?` (in code: `# Q: ...`),
    press **Ctrl+S**. The answer streams in. 🎉

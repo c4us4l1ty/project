@@ -384,6 +384,31 @@ async function main() {
     console.log("PASS  11 multi-byte UTF-8 split across chunks preserved");
   }
 
+  // 12) Stale pointer (pendrive moved / new drive letter): auto-discovery
+  //     finds chat.py + config.txt by scanning, no Set Config needed
+  {
+    const fakeStick = path.join(tmpDemo, "stick", "PendriveAI");
+    fs.mkdirSync(fakeStick, { recursive: true });
+    fs.copyFileSync(path.join(repoRoot, "chat.py"), path.join(fakeStick, "chat.py"));
+    fs.writeFileSync(path.join(fakeStick, "config.txt"), "provider=demo\n");
+    const ptr = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
+    const savedConfig = ptr.config;
+    ptr.chatScript = path.join(tmpDemo, "no-such-drive", "chat.py");
+    ptr.config = path.join(tmpDemo, "no-such-drive", "config.txt");
+    ptr.powershellScript = path.join(tmpDemo, "no-such-drive", "chat.ps1");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    process.env.PENDRIVE_AI_DISCOVERY_ROOTS = path.join(tmpDemo, "stick");
+    const { doc } = makeEditor("Q: discovery?\n", { languageId: "markdown", fileName: "l/chat.md" });
+    await cmds["pendriveAI.ask"]();
+    await waitFor(() => doc.getText().includes("A: [demo mode"), "auto-discovered pendrive answered");
+    delete process.env.PENDRIVE_AI_DISCOVERY_ROOTS;
+    ptr.chatScript = path.join(repoRoot, "chat.py");
+    ptr.config = savedConfig;
+    ptr.powershellScript = path.join(repoRoot, "chat.ps1");
+    fs.writeFileSync(pointerPath, JSON.stringify(ptr));
+    console.log("PASS  12 stale pointer auto-discovers pendrive (chat.py + keys)");
+  }
+
   // The only error ever shown across all scenarios is scenario 10's.
   assert.strictEqual(errors.length, 1, "unexpected error messages: " + errors.join(" | "));
   assert.ok(errors[0].includes("stream interrupted"));

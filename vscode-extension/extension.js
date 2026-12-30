@@ -93,10 +93,82 @@ function loadPointer() {
   }
 }
 
+// ---------------------------------------------------------------------
+// Pendrive auto-discovery: the pointer file stores the drive letter from
+// install time, which changes whenever the stick moves to another PC or
+// port. When the pointer (or setting) no longer resolves, scan drives /
+// mount points for a folder containing chat.py + config.txt (the keys
+// always travel with the program on the stick) -- no reinstall and no
+// manual "Set Config" needed per plug-in. Result is cached per session
+// and re-checked for existence on every use.
+// ---------------------------------------------------------------------
+let discoveredDir = null;
+
+function discoveryRoots() {
+  const custom = process.env.PENDRIVE_AI_DISCOVERY_ROOTS;
+  if (custom) return custom.split(path.delimiter).filter(Boolean);
+  if (process.platform === "win32") {
+    const roots = [];
+    for (let c = 67; c <= 90; c++) roots.push(String.fromCharCode(c) + ":\\");
+    return roots;
+  }
+  const user = process.env.USER || process.env.LOGNAME || "";
+  return ["/mnt", "/media/" + user, "/run/media/" + user, "/Volumes"].filter(
+    (r) => r.length > 1
+  );
+}
+
+function isPendriveDir(dir) {
+  try {
+    return (
+      fs.existsSync(path.join(dir, "chat.py")) &&
+      fs.existsSync(path.join(dir, "config.txt"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function discoverPendriveDir() {
+  if (discoveredDir && isPendriveDir(discoveredDir)) return discoveredDir;
+  discoveredDir = null;
+  for (const root of discoveryRoots()) {
+    let entries = [];
+    try {
+      if (!fs.existsSync(root)) continue;
+      if (isPendriveDir(root)) return (discoveredDir = root);
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const cand = path.join(root, e.name);
+      if (isPendriveDir(cand)) return (discoveredDir = cand);
+      let subs = [];
+      try {
+        subs = fs.readdirSync(cand, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const s of subs) {
+        if (!s.isDirectory()) continue;
+        const cand2 = path.join(cand, s.name);
+        if (isPendriveDir(cand2)) return (discoveredDir = cand2);
+      }
+    }
+  }
+  return null;
+}
+
 function resolveConfigPath() {
   const setting = vscode.workspace.getConfiguration("pendriveAI").get("configPath", "");
-  if (setting) return setting;
-  return loadPointer().config || "";
+  if (setting && fs.existsSync(setting)) return setting;
+  const pointed = loadPointer().config || "";
+  if (pointed && fs.existsSync(pointed)) return pointed;
+  const disc = discoverPendriveDir();
+  if (disc) return path.join(disc, "config.txt");
+  return setting || pointed || "";
 }
 
 function firstExisting(candidates) {
@@ -108,12 +180,18 @@ function firstExisting(candidates) {
 
 function resolveScript() {
   const p = loadPointer();
-  return firstExisting([p.chatScript, path.join(__dirname, "chat.py")]);
+  if (p.chatScript && fs.existsSync(p.chatScript)) return p.chatScript;
+  const disc = discoverPendriveDir();
+  if (disc) return path.join(disc, "chat.py");
+  return firstExisting([path.join(__dirname, "chat.py")]);
 }
 
 function resolvePs1() {
   const p = loadPointer();
-  return firstExisting([p.powershellScript, path.join(__dirname, "chat.ps1")]);
+  if (p.powershellScript && fs.existsSync(p.powershellScript)) return p.powershellScript;
+  const disc = discoverPendriveDir();
+  if (disc) return path.join(disc, "chat.ps1");
+  return firstExisting([path.join(__dirname, "chat.ps1")]);
 }
 
 function pythonCandidates() {
