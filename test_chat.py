@@ -169,6 +169,63 @@ class TestEndToEndDemo(unittest.TestCase):
         self.assertIn("You asked: What is the capital of Nepal?", out2)
 
 
+class TestCommentAwareCli(unittest.TestCase):
+    """PyCharm watcher / terminal mode in code files: answers must be
+    comment-prefixed so the file stays valid code."""
+
+    def run_demo(self, content, filename="app.py", *extra_args):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, filename)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            rc = chat.main(["--demo", *extra_args, path])
+            with open(path, encoding="utf-8") as fh:
+                return rc, fh.read()
+
+    def test_python_file_answer_remains_valid_python(self):
+        rc, out = self.run_demo("# Q: say hi\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("# A: [demo mode", out)
+        self.assertIn("\n# You asked: say hi", out)
+        self.assertTrue(out.rstrip().endswith("# Q:"))
+        compile(out, "app.py", "exec")  # must not raise SyntaxError
+
+    def test_if_pending_silent_success_when_already_answered(self):
+        content = "# Q: done\n\n# A: ok\n"
+        rc, out = self.run_demo(content, "app.py", "--if-pending")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, content)
+
+    def test_if_pending_still_answers_pending_question(self):
+        rc, out = self.run_demo("# Q: hi\n", "app.py", "--if-pending")
+        self.assertEqual(rc, 0)
+        self.assertIn("# A: [demo mode", out)
+
+    def test_text_mode_learns_prefix_from_extension(self):
+        rc, out = self.run_demo("", "x.py", "--text", "hello?")
+        self.assertEqual(rc, 0)
+        self.assertIn("# Q: hello?", out)
+        self.assertIn("# A: [demo mode", out)
+
+    def test_markdown_stays_bare(self):
+        rc, out = self.run_demo("Q: hi\n", "chat.md")
+        self.assertEqual(rc, 0)
+        self.assertIn("\nA: [demo mode", out)
+        self.assertNotIn("# A:", out)
+
+    def test_prefix_stream(self):
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\nb", "\nc"]), "# ")), "a\n# b\n# c")
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\n"]), "# ")), "a\n")
+        # blank lines inside the answer become "# " lines (same formatting
+        # the VSCode extension produces via split-and-join)
+        self.assertEqual("".join(chat.prefix_stream(iter(["a\n\nb"]), "# ")), "a\n# \n# b")
+        self.assertEqual("".join(chat.prefix_stream(iter(["x"]), "")), "x")
+
+    def test_parse_turn_carries_prefix(self):
+        turns = chat.parse_turns("# Q: hi\n\n// A: yo\n\nQ: bare\n")
+        self.assertEqual([t.get("prefix") for t in turns], ["# ", "// ", ""])
+
+
 class TestCommentMarkers(unittest.TestCase):
     def test_hash_comment_markers_in_python_files(self):
         turns = chat.parse_turns("# Q: what does this do?\n\n# A: it prints hello.\n")

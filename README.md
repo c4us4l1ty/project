@@ -51,6 +51,15 @@ above/within your code, put the cursor there (or select code to rewrite),
 run **"Pendrive AI: Complete Code at Cursor / Selection"** (Ctrl+Shift+P,
 or right-click menu). Output is code-only and streams in at the cursor.
 
+**In PyCharm** (no plugin needed, no admin): the installer merges a
+**File Watcher** into PyCharm's user config — type `# Q: ...`, press
+Ctrl+S, and `chat.py` appends the answer (as comments, so your Python
+stays valid). It also adds **External Tools** ("Pendrive AI: Ask" /
+"…Ask About Selection") to the editor right-click menu. Templates live
+in `pycharm/` if you want to set it up by hand; `install.bat
+-PycharmProject C:\your\project` additionally drops a per-project
+watcher into that project's `.idea/`. Restart PyCharm once after installing.
+
 **In Zed** there's no extension API for this flow, so the installer instead
 registers the same thing as entries in Zed's **global** `tasks.json`
 (user-level, all projects): "Pendrive AI: Ask …" via `task: spawn`.
@@ -62,6 +71,27 @@ Open the *pendrive folder itself* as the project in VSCode/Zed, edit
 tasks ("AI: Ask …"). Zero install — but only works inside that folder.
 Still handy on a machine where you can't install anything. Terminal works
 too: `sh start.sh chat.txt` / `start.bat chat.txt`.
+
+## Windows without admin rights (VSCode + PyCharm)
+
+Everything the installers touch is inside your user profile — no admin,
+no PATH editing, no registry, nothing machine-wide:
+
+| Piece | Written to (per-user) | Admin needed? |
+|---|---|---|
+| VSCode extension | `%USERPROFILE%\.vscode\extensions\pendrive-ai.…` | No |
+| Pendrive pointer (`pendrive-ai.json`) | inside that extension folder | No |
+| PyCharm watcher + tools | `%APPDATA%\JetBrains\PyCharm<ver>\options\watcherTasks.xml`, `…\tools\External Tools.xml` | No |
+| Zed global tasks | `%APPDATA%\Zed\tasks.json` | No |
+| `install.ps1` execution | per-invocation `-ExecutionPolicy Bypass` only | No |
+
+If Python itself is missing on the Windows box: install it from
+python.org with the default **"Install for me only"** option (per-user,
+no admin) — or skip Python entirely and let `chat.ps1` (built-in
+PowerShell) drive PyCharm/Zed via the watcher/external tools.
+**Close PyCharm before running the installer** if it's open (JetBrains
+IDEs rewrite config files on exit and would clobber the new entries);
+restart PyCharm once afterwards.
 
 ## Is this actually possible? Caveats, honestly
 
@@ -152,6 +182,8 @@ status-bar button. Optional VSCode keybinding for Ask:
 | `Python 3 was not found` | Linux: install `python3`. macOS: python.org once. Windows: install Python, or let the PowerShell fallback kick in (check `usePowerShellFallback`). |
 | HTTP 401 | Wrong/expired key, or key doesn't match `provider=`. |
 | Windows/Zed global task does nothing sane | Zed-on-Windows shell quoting varies — prefer Mode A in VSCode, or Mode B `start.bat`. |
+| PyCharm watcher doesn't fire | Restart PyCharm after installing; check Settings → Tools → File Watchers shows "Pendrive AI Ask" enabled, scope = Project Files; save with Ctrl+S (fires on save, not per keystroke). If you re-ran the installer while PyCharm was open, close PyCharm and re-run it. |
+| PyCharm external tools missing | Right-click editor → External Tools submenu; or Tools menu. Manual fallback values are in `pycharm/external-tools.xml` ('__' tokens → your pendrive `chat.py`). |
 | Don't edit while streaming | The answer is being inserted live; typing in the same spot fights it. Errors get written into the file as `(error: …)`. |
 
 ## Files
@@ -160,10 +192,11 @@ status-bar button. Optional VSCode keybinding for Ask:
 |---|---|
 | `chat.py` | The brain. Stdlib-only Python 3. CLI (Mode B) + `--pipe` protocol (Mode A) + `demo`. |
 | `chat.ps1` | Windows no-Python fallback (CLI + `--pipe`). |
-| `vscode-extension/` | The VSCode extension (plain JS, zero dependencies). |
+| `vscode-extension/` | The VSCode extension (plain JS, zero dependencies) + `test-extension.js` headless harness. |
+| `pycharm/` | PyCharm integration templates: global/project/watcher-export File Watcher XML + External Tools XML (installer substitutes pendrive paths and merges). |
 | `pendrive-ai-chat.vsix` | Prebuilt extension package (`python3 build-vsix.py` to rebuild). |
 | `install.bat` / `install.ps1` / `install.sh` | One-time installers (extension copy + pendrive pointer + Zed global tasks). |
-| `build-vsix.py` | Builds the `.vsix` with stdlib zipfile — no vsce needed. |
+| `build-vsix.py` | Builds the `.vsix` — official `@vscode/vsce` when available, stdlib-zip fallback otherwise. |
 | `chat.txt` | Example conversation — start here. |
 | `config.example.txt` | Copy → `config.txt`, paste your key. |
 | `start.sh` / `start.bat` | Terminal launchers that find Python 3 (also used by Zed global tasks). |
@@ -176,12 +209,32 @@ status-bar button. Optional VSCode keybinding for Ask:
 python3 -m unittest -v
 ```
 
-29 tests, no network: Q/A parsing ( incl. `# Q:`/`// Q:` comment markers),
+36 tests, no network: Q/A parsing (incl. `# Q:`/`// Q:` comment markers),
 history building, per-provider payloads, config/env resolution, end-to-end
-demo mode, the `--pipe` JSON protocol + code-fence stripping, and both SSE
-streaming parsers against a mocked HTTP layer. The extension and installers
-are exercised via `node --check` and a sandboxed-HOME install run
-(extension JS can't fully run outside VSCode — first real test is your machine).
+demo mode, comment-aware appends (answers in `.py` files stay valid Python),
+the `--pipe` JSON protocol + code-fence stripping, `--if-pending` watcher
+mode, and both SSE streaming parsers against a mocked HTTP layer.
+
+**Everything Windows-shaped is tested from Linux** (this repo was built on
+Linux; there is no Windows/VSCode/PyCharm/PowerShell in the dev sandbox, and
+the sandbox network can't fetch Microsoft's PowerShell binaries):
+- **Extension**: `node vscode-extension/test-extension.js` runs the *real*
+  `extension.js` against a fake VSCode host (documents/edits/save events)
+  while it spawns the real `chat.py --pipe` — ask, on-save, selection,
+  completion, and settings all asserted.
+- **`.vsix`**: built and validated with the official `@vscode/vsce`
+  packager (`python3 build-vsix.py`, stdlib-zip fallback).
+- **Installers**: `install.sh` run end-to-end in a sandboxed HOME (VSCode
+  pointer, Zed merge, PyCharm watcher/tools merge preserving pre-existing
+  entries, idempotent re-runs, paths with spaces). `install.ps1` uses the
+  same templates/merge semantics, is written for Windows PowerShell 5.1
+  (no PS7-only syntax), and passes a structural balance/compat check.
+- **PyCharm XML**: template schemas verified against JetBrains docs and
+  community config examples; generated files validated as well-formed XML.
+
+Still worth a first-run smoke test on your Windows machine (VSCode reload +
+one Ctrl+S; PyCharm restart + one Ctrl+S) — that's the one environment
+money can't fake from here.
 
 ## Fun upgrades next
 

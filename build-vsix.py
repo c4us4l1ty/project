@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Build pendrive-ai-chat.vsix by hand (stdlib zipfile only -- no vsce/npm).
+"""Build pendrive-ai-chat.vsix.
 
-A .vsix is just a zip: [Content_Types].xml + extension.vsixmanifest +
-the extension folder under extension/. We also bundle chat.py and
-chat.ps1 inside the extension as fallbacks (the installer normally
-points the extension at the copies on the pendrive instead).
+Preferred path: `@vscode/vsce package` (the official VSCode packager)
+when it is available -- either `vsce` on PATH or via npx. That is the
+authoritative build: it validates package.json/manifest for real.
+
+Fallback path (no npx/node needed): hand-packed zip via stdlib
+zipfile -- a .vsix is just [Content_Types].xml + extension.vsixmanifest
++ the extension folder under extension/.
+
+Either way, chat.py and chat.ps1 from the repo root are staged into
+vscode-extension/ first (bundled fallbacks inside the package; the
+installer normally points the extension at the pendrive copies).
+The staged copies are git-ignored and removed again after building.
 
 Usage:  python3 build-vsix.py     ->  ./pendrive-ai-chat.vsix
 Install: code --install-extension pendrive-ai-chat.vsix
@@ -14,11 +22,16 @@ Install: code --install-extension pendrive-ai-chat.vsix
 
 import json
 import os
+import shutil
+import subprocess
+import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EXT_DIR = os.path.join(ROOT, "vscode-extension")
 OUT = os.path.join(ROOT, "pendrive-ai-chat.vsix")
+STAGED = ("chat.py", "chat.ps1", "LICENSE")
+EXCLUDED_FROM_ZIP = {"test-extension.js", "pendrive-ai.json"}
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -50,31 +63,79 @@ MANIFEST_TEMPLATE = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
-def main():
-    with open(os.path.join(EXT_DIR, "package.json"), encoding="utf-8") as fh:
-        version = json.load(fh)["version"]
+def stage_scripts():
+    for name in STAGED:
+        shutil.copy2(os.path.join(ROOT, name), os.path.join(EXT_DIR, name))
 
+
+def unstage_scripts():
+    for name in STAGED:
+        staged = os.path.join(EXT_DIR, name)
+        if os.path.exists(staged):
+            os.remove(staged)
+
+
+def build_with_vsce():
+    """Try the official packager; return True on success."""
+    vsce = shutil.which("vsce")
+    if vsce:
+        cmd = [vsce, "package", "--no-dependencies", "--out", OUT]
+    elif shutil.which("npx"):
+        cmd = ["npx", "-y", "@vscode/vsce", "package", "--no-dependencies", "--out", OUT]
+    else:
+        return False
+    print("building with vsce:", " ".join(cmd))
+    try:
+        result = subprocess.run(cmd, cwd=EXT_DIR, capture_output=True, text=True, timeout=600)
+    except Exception as e:
+        print(f"vsce could not run ({e}); falling back to zipfile build")
+        return False
+    sys.stdout.write(result.stdout)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    if result.returncode != 0 or not os.path.exists(OUT):
+        print("vsce failed; falling back to zipfile build")
+        return False
+    return True
+
+
+def build_with_zipfile(version):
     if os.path.exists(OUT):
         os.remove(OUT)
     with zipfile.ZipFile(OUT, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", CONTENT_TYPES)
         zf.writestr("extension.vsixmanifest", MANIFEST_TEMPLATE.format(version=version))
         for dirpath, _dirs, files in os.walk(EXT_DIR):
-            # never bundle the installer's pointer file or node_modules
-            files = [f for f in files if f != "pendrive-ai.json"]
             for name in files:
+                if name in EXCLUDED_FROM_ZIP or name == ".vscodeignore":
+                    continue
                 full = os.path.join(dirpath, name)
                 arc = os.path.join("extension", os.path.relpath(full, EXT_DIR))
                 zf.write(full, arc)
-        # bundled fallbacks (installer pointer normally overrides these)
-        for name in ("chat.py", "chat.ps1"):
-            zf.write(os.path.join(ROOT, name), os.path.join("extension", name))
+    return True
 
-    size = os.path.getsize(OUT)
-    print(f"built {OUT} ({size} bytes, version {version})")
+
+def verify():
     with zipfile.ZipFile(OUT) as zf:
-        for info in zf.infolist():
-            print(f"  {info.filename}  ({info.file_size} bytes)")
+        names = zf.namelist()
+        assert "extension/package.json" in names, names
+        assert "extension/extension.js" in names, names
+        assert "extension/chat.py" in names, "chat.py not bundled!"
+        assert zf.testzip() is None
+    print(f"verified {OUT} ({os.path.getsize(OUT)} bytes)")
+
+
+def main():
+    with open(os.path.join(EXT_DIR, "package.json"), encoding="utf-8") as fh:
+        version = json.load(fh)["version"]
+    stage_scripts()
+    try:
+        if not build_with_vsce():
+            print("building with stdlib zipfile (fallback)")
+            build_with_zipfile(version)
+    finally:
+        unstage_scripts()
+    verify()
 
 
 if __name__ == "__main__":

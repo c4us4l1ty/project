@@ -104,7 +104,7 @@ ASSISTANT_MARKERS = {"a", "answer", "assistant"}
 # behind a comment token ("# Q: ..." in Python, "// Q: ..." in JS), so
 # the same protocol works inside code files without breaking syntax.
 MARKER_RE = re.compile(
-    r"^\s*(?:#|//|--|<!--)?\s*(Q|Question|You|User|A|Assistant|Answer)\s*:\s?(.*)$",
+    r"^\s*(#|//|--|<!--)?\s*(Q|Question|You|User|A|Assistant|Answer)\s*:\s?(.*)$",
     re.IGNORECASE,
 )
 
@@ -238,9 +238,11 @@ def parse_turns(text):
     for line in text.splitlines():
         m = MARKER_RE.match(line)
         if m:
-            marker = m.group(1).lower()
+            marker = m.group(2).lower()
             role = "user" if marker in USER_MARKERS else "assistant"
-            current = {"role": role, "lines": [m.group(2)]}
+            # comment token in front of the marker ("# " / "// " / ...), or ""
+            prefix = (m.group(1) + " ") if m.group(1) else ""
+            current = {"role": role, "prefix": prefix, "lines": [m.group(3)]}
             turns.append(current)
         elif current is not None:
             current["lines"].append(line)
@@ -248,15 +250,44 @@ def parse_turns(text):
     for turn in turns:
         body = "\n".join(turn["lines"]).strip()
         if body:
-            cleaned.append({"role": turn["role"], "text": body})
+            cleaned.append({"role": turn["role"], "prefix": turn["prefix"], "text": body})
     return cleaned
+
+
+def pending_turn(turns):
+    """The last user turn dict if it has no assistant reply yet, else None."""
+    if turns and turns[-1]["role"] == "user":
+        return turns[-1]
+    return None
 
 
 def pending_question(turns):
     """The last user turn if it has no assistant reply yet, else None."""
-    if turns and turns[-1]["role"] == "user":
-        return turns[-1]["text"]
-    return None
+    turn = pending_turn(turns)
+    return turn["text"] if turn else None
+
+
+# File extension -> line-comment prefix, used to format answers when a
+# file has no existing comment markers to learn the style from.
+EXT_COMMENT_PREFIX = {
+    ".py": "# ", ".sh": "# ", ".bash": "# ", ".rb": "# ", ".pl": "# ",
+    ".pm": "# ", ".r": "# ", ".yaml": "# ", ".yml": "# ",
+    ".js": "// ", ".mjs": "// ", ".ts": "// ", ".java": "// ", ".c": "// ",
+    ".h": "// ", ".cpp": "// ", ".hpp": "// ", ".cs": "// ", ".go": "// ",
+    ".rs": "// ", ".php": "// ", ".swift": "// ", ".kt": "// ", ".scala": "// ",
+    ".sql": "-- ", ".lua": "-- ", ".hs": "-- ",
+    ".html": "<!-- ", ".xml": "<!-- ",
+}
+
+
+def comment_prefix_for(path, turns):
+    """Comment prefix ('# ', '// ', ...) for answers appended to `path`:
+    reuse the style of the file's existing markers when present."""
+    for turn in reversed(turns):
+        if turn.get("prefix"):
+            return turn["prefix"]
+    ext = os.path.splitext(path or "")[1].lower()
+    return EXT_COMMENT_PREFIX.get(ext, "")
 
 
 def build_messages(turns, spec, extra_user_text=None):
@@ -530,25 +561,51 @@ def separator(content, nl):
     return nl + nl
 
 
-def answer_into_file(path, prefix, chunk_factory, nl):
-    """Append prefix (e.g. blank line + 'A: '), stream the answer in,
-    then leave a fresh 'Q: ' scaffold for the next question."""
+def prefix_stream(chunks, comment_prefix):
+    """Yield chunks with `comment_prefix` inserted at every line start
+    after the first, so a multi-line answer stays valid commented code
+    (e.g. every line of the answer in a .py file starts with '# ')."""
+    if not comment_prefix:
+        yield from chunks
+        return
+    buffer = ""
+    at_line_start = False
+    for chunk in chunks:
+        if at_line_start and chunk:
+            yield comment_prefix
+            at_line_start = False
+        buffer += chunk
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            yield line + "\n"
+            at_line_start = True
+            if buffer:
+                yield comment_prefix
+                at_line_start = False
+    if buffer:
+        yield buffer
+
+
+def answer_into_file(path, head, chunk_factory, nl, comment_prefix=""):
+    """Append head (e.g. blank line + 'A: '), stream the answer in
+    (comment-prefixed per line when comment_prefix is given), then
+    leave a fresh 'Q: ' scaffold for the next question."""
     with open(path, "a", encoding="utf-8", newline="") as fh:
-        fh.write(prefix)
+        fh.write(head)
         fh.flush()
         got_any = False
         try:
-            for chunk in chunk_factory():
+            for chunk in prefix_stream(chunk_factory(), comment_prefix):
                 fh.write(chunk)
                 fh.flush()
                 got_any = True
             if not got_any:
                 fh.write("(empty response from the model)")
         except UsageError as e:
-            fh.write(f"{nl}{nl}(error: {e})")
+            fh.write(f"{nl}{nl}{comment_prefix}(error: {e})")
             fh.flush()
             raise
-        fh.write(f"{nl}{nl}Q: ")
+        fh.write(f"{nl}{nl}{comment_prefix}Q: ")
         fh.flush()
 
 
@@ -569,6 +626,8 @@ def main(argv=None):
     parser.add_argument("--provider", help="override provider from config/env")
     parser.add_argument("--model", help="override model from config/env")
     parser.add_argument("--demo", action="store_true", help="offline fake answer (no key/network)")
+    parser.add_argument("--if-pending", action="store_true",
+                        help="exit 0 silently when there is no unanswered Q: (for editor file watchers)")
     parser.add_argument("--pipe", action="store_true",
                         help="editor mode: read one JSON request from stdin, stream JSON lines to stdout")
     parser.add_argument("--version", action="version", version=f"pendrive-ai-chat {VERSION}")
@@ -615,12 +674,13 @@ def main(argv=None):
             nl = detect_newline(content)
             turns = parse_turns(content)
             messages = build_messages(turns, spec, extra_user_text=args.text.strip())
-            prefix = (
+            cp = comment_prefix_for(args.file, turns)
+            head = (
                 separator(content, nl)
-                + f"Q: {args.text.strip()}{nl}{nl}A: "
+                + f"{cp}Q: {args.text.strip()}{nl}{nl}{cp}A: "
             )
             try:
-                answer_into_file(args.file, prefix, lambda: make_stream(spec, messages), nl)
+                answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
             except UsageError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 1
@@ -648,7 +708,10 @@ def main(argv=None):
         content = fh.read()
     nl = detect_newline(content)
     turns = parse_turns(content)
-    if pending_question(turns) is None:
+    pending = pending_turn(turns)
+    if pending is None:
+        if args.if_pending:
+            return 0  # watcher mode: nothing to do is success, stay silent
         if not turns:
             print(
                 "error: no 'Q:' question found in this file.\n"
@@ -663,9 +726,10 @@ def main(argv=None):
             )
         return 1
     messages = build_messages(turns, spec)
-    prefix = separator(content, nl) + "A: "
+    cp = pending.get("prefix", "")
+    head = separator(content, nl) + f"{cp}A: "
     try:
-        answer_into_file(args.file, prefix, lambda: make_stream(spec, messages), nl)
+        answer_into_file(args.file, head, lambda: make_stream(spec, messages), nl, cp)
     except UsageError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

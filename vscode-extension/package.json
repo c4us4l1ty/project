@@ -5,6 +5,10 @@
   "version": "1.0.0",
   "publisher": "pendrive-ai",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/c4us4l1ty/project.git"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },

@@ -1,0 +1,5 @@
+test-extension.js
+pendrive-ai.json
+node_modules/**
+.vscode/**
+*.bak

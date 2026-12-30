@@ -19,7 +19,8 @@ param(
     [string]$Text,
     [string]$Config,
     [switch]$Demo,
-    [switch]$Pipe
+    [switch]$Pipe,
+    [switch]$IfPending
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,11 +55,12 @@ function Get-Turns([string]$Content) {
     $turns = New-Object System.Collections.ArrayList
     $current = $null
     foreach ($line in ($Content -split '\r?\n')) {
-        if ($line -match '^\s*(?:#|//|--|<!--)?\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$') {
-            $marker = $Matches[1].ToLower()
+        if ($line -match '^\s*(#|//|--|<!--)?\s*(Q|Question|You|User|A|Answer|Assistant)\s*:\s?(.*)$') {
+            $marker = $Matches[2].ToLower()
+            $pfx = if ($Matches[1]) { $Matches[1] + ' ' } else { '' }
             $role = if ($marker -in @('q','question','you','user')) { 'user' } else { 'assistant' }
-            $current = @{ Role = $role; Lines = New-Object System.Collections.ArrayList }
-            [void]$current.Lines.Add($Matches[2])
+            $current = @{ Role = $role; Prefix = $pfx; Lines = New-Object System.Collections.ArrayList }
+            [void]$current.Lines.Add($Matches[3])
             [void]$turns.Add($current)
         } elseif ($null -ne $current) {
             [void]$current.Lines.Add($line)
@@ -67,7 +69,7 @@ function Get-Turns([string]$Content) {
     $clean = New-Object System.Collections.ArrayList
     foreach ($turn in $turns) {
         $body = (($turn.Lines -join "`n").Trim())
-        if ($body) { [void]$clean.Add(@{ Role = $turn.Role; Text = $body }) }
+        if ($body) { [void]$clean.Add(@{ Role = $turn.Role; Prefix = $turn.Prefix; Text = $body }) }
     }
     return $clean
 }
@@ -179,20 +181,35 @@ if ($File -and (Test-Path -LiteralPath $File)) { $content = Get-Content -Literal
 $nl = if ($content.Contains("`r`n")) { "`r`n" } else { "`n" }
 $turns = @(Get-Turns $content)
 
+$extCommentPrefix = @{
+    '.py'='# '; '.sh'='# '; '.rb'='# '; '.pl'='# '; '.yaml'='# '; '.yml'='# '
+    '.js'='// '; '.mjs'='// '; '.ts'='// '; '.java'='// '; '.c'='// '; '.cpp'='// '
+    '.cs'='// '; '.go'='// '; '.rs'='// '; '.php'='// '
+    '.sql'='-- '; '.lua'='-- '; '.hs'='-- '
+    '.html'='<!-- '; '.xml'='<!-- '
+}
+$cp = ''
 if ($Text) {
+    for ($i = $turns.Count - 1; $i -ge 0; $i--) { if ($turns[$i].Prefix) { $cp = $turns[$i].Prefix; break } }
+    if (-not $cp -and $File) {
+        $ext = [System.IO.Path]::GetExtension($File).ToLower()
+        if ($extCommentPrefix.ContainsKey($ext)) { $cp = $extCommentPrefix[$ext] }
+    }
     $prefix = ''
     if ($content -and -not $content.EndsWith($nl + $nl)) { $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl } }
-    $prefix += "Q: $($Text.Trim())$nl$nl" + 'A: '
+    $prefix += "${cp}Q: $($Text.Trim())$nl$nl${cp}A: "
     $messages = @()
     foreach ($t in $turns) { $messages += @{ role = $t.Role; content = $t.Text } }
     $messages += @{ role = 'user'; content = $Text.Trim() }
 } else {
     if ($turns.Count -eq 0 -or $turns[-1].Role -ne 'user') {
+        if ($IfPending) { exit 0 }  # watcher mode: nothing to do is success
         throw "Nothing to answer: no unanswered 'Q:' found in $File. Type a question after 'Q:' first."
     }
+    $cp = if ($turns[-1].Prefix) { $turns[-1].Prefix } else { '' }
     $prefix = ''
     if ($content -and -not $content.EndsWith($nl + $nl)) { $prefix = if ($content.EndsWith($nl)) { $nl } else { $nl + $nl } }
-    $prefix += 'A: '
+    $prefix += "${cp}A: "
     $messages = @()
     foreach ($t in $turns) { $messages += @{ role = $t.Role; content = $t.Text } }
 }
@@ -204,11 +221,14 @@ if (-not $File) {
 
 Append-Text $File $prefix
 try {
-    $answer = Invoke-Chat $messages
+    $rawAnswer = Invoke-Chat $messages
+    $answer = if ($null -eq $rawAnswer) { '' } else { ([string]$rawAnswer).TrimEnd() }
     if (-not $answer) { $answer = '(empty response from the model)' }
-    Append-Text $File ($answer + $nl + $nl + 'Q: ')
+    $answer = $answer -replace "`r`n", "`n"
+    $formatted = if ($cp) { (($answer -split "`n") -join ($nl + $cp)) } else { $answer -replace "`n", $nl }
+    Append-Text $File ($formatted + $nl + $nl + $cp + 'Q: ')
     Write-Output "Answered in $File via $provider ($model)"
 } catch {
-    Append-Text $File ("$nl$nl(error: $($_.Exception.Message))$nl$nl" + 'Q: ')
+    Append-Text $File ("$nl$nl${cp}(error: $($_.Exception.Message))$nl$nl${cp}" + 'Q: ')
     throw
 }
